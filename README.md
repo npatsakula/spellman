@@ -2,9 +2,9 @@
 
 **Fast, tiny language detection with first-class Cyrillic coverage.**
 
-spellman tells you what language a text is written in. It covers 30
-languages — the big world languages *plus* twenty Cyrillic-script
-languages most detectors have never heard of — and it is built for the
+spellman tells you what language a text is written in. It covers 42
+languages — twenty-one Cyrillic-script languages, eleven Latin-script
+languages, and ten direct-script languages — and it is built for the
 text that actually breaks language detectors: tweets, chat messages,
 comments, two-word utterances, and closely-related language pairs like
 Russian/Ukrainian or Bulgarian/Macedonian.
@@ -60,11 +60,11 @@ requirements.
 | group | languages |
 |---|---|
 | East Slavic | Russian, Ukrainian, Belarusian |
-| South Slavic | Bulgarian, Macedonian, Serbian (Cyrillic) |
-| Turkic | Kazakh, Kyrgyz, Uzbek (Cyrillic), Tatar, Bashkir, Chuvash, Yakut (Sakha), Tuvan |
+| South Slavic | Bulgarian, Macedonian, Serbian (Cyrillic / Latin) |
+| Turkic | Kazakh (Cyrillic / Latin), Kyrgyz, Uzbek (Cyrillic / Latin), Tatar, Bashkir, Chuvash, Yakut (Sakha), Tuvan, Azerbaijani (Latin / Cyrillic), Turkish, Turkmen (Latin / Cyrillic) |
 | Other Cyrillic | Tajik, Mongolian, Ossetic, Chechen, Udmurt, Meadow Mari, Komi-Zyrian |
-| Latin script | English, Spanish, French, Portuguese, German |
-| Script-routed | Mandarin, Japanese, Hindi, Arabic (detected by script alone) |
+| Other Latin | English, Spanish, French, Portuguese, German, Italian, Polish, Romanian |
+| Script-routed | Mandarin, Japanese, Hindi, Arabic, Armenian, Georgian, Korean, Greek, Hebrew, Thai (detected by script alone) |
 
 The Cyrillic minority languages (Yakut, Tuvan, Udmurt, Komi, Mari,
 Ossetic, Chechen…) are a deliberate focus: spellman was trained on

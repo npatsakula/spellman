@@ -52,6 +52,12 @@ fn parquet_train_export_and_detect_end_to_end() {
         ("ukr", "Ми пішли гуляти до парку біля річки."),
         ("ukr", "Ця книжка виявилася дуже цікавою та корисною."),
         ("ukr", "Завтра буде важлива зустріч в офісі."),
+        ("tur", "Merhaba, bugün nasılsın? Hava çok güzel ve güneşli."),
+        ("tur", "Rust programlama dilini öğrenmeyi çok seviyorum."),
+        ("tur", "Bu sabah sıcak bir fincan türk kahvesi içtim."),
+        ("tur", "Nehir kenarındaki parkta uzun bir yürüyüşe çıktık."),
+        ("tur", "Bu kitap gerçekten çok ilginç ve faydalı çıktı."),
+        ("tur", "Yarın ofiste önemli bir toplantımız olacak."),
     ];
 
     let schema = Arc::new(Schema::new(vec![
@@ -124,6 +130,7 @@ fn parquet_train_export_and_detect_end_to_end() {
 
     let detector = Detector::load(&out_dir).unwrap();
     assert_eq!(detector.metadata().version, 3);
+    assert_eq!(detector.metadata().languages.len(), 32);
     assert_eq!(detector.metadata().log2_d, 12);
     let rus = detector.detect("Привет, как дела сегодня?").unwrap();
     assert_eq!((rus.lang, rus.script), (Lang::Rus, Script::Cyrillic));
@@ -131,4 +138,12 @@ fn parquet_train_export_and_detect_end_to_end() {
     assert_eq!((eng.lang, eng.script), (Lang::Eng, Script::Latin));
     let ukr = detector.detect("Привіт, як справи сьогодні?").unwrap();
     assert_eq!((ukr.lang, ukr.script), (Lang::Ukr, Script::Cyrillic));
+    let tur = detector.detect("Merhaba, bugün nasılsın?").unwrap();
+    assert_eq!((tur.lang, tur.script), (Lang::Tur, Script::Latin));
+    let hye = detector.detect("Բարև աշխարհ").unwrap();
+    assert_eq!((hye.lang, hye.script), (Lang::Hye, Script::Armenian));
+    let kat = detector.detect("გამარჯობა მსოფლიო").unwrap();
+    assert_eq!((kat.lang, kat.script), (Lang::Kat, Script::Georgian));
+    let kor = detector.detect("안녕하세요 세계").unwrap();
+    assert_eq!((kor.lang, kor.script), (Lang::Kor, Script::Hangul));
 }

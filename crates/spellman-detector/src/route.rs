@@ -3,11 +3,20 @@
 //! Script classification itself lives in `spellman-language`
 //! (`char_script`); this module maps scripts onto the detector's model
 //! layout. Scripts with exactly one supported language (kana→jpn, Han→cmn,
-//! Devanagari→hin, Arabic→ara) resolve directly and never touch a model;
-//! Latin and Cyrillic text goes to the corresponding script-group columns
-//! of the folded score table.
+//! Devanagari→hin, Arabic→ara, Armenian→hye, Georgian→kat, Hangul→kor,
+//! Greek→ell, Hebrew→heb, Thai→tha) resolve directly and never touch a model;
+//! Latin and Cyrillic text goes to the 32-column folded score table.
 
 use spellman_language::{Lang, NUM_LANGS, Script};
+
+/// Number of trained model columns (`Cyrillic 0..21` + `Latin 21..32`).
+/// Fits an exact 32-byte SIMD row with zero wasted lanes.
+pub const NUM_MODEL_LANGS: usize = 32;
+
+/// Languages that have trained columns in the folded score table, in model
+/// column order. Direct-script languages are resolved before the model runs
+/// and do not occupy columns.
+pub const MODEL_LANGS: &[Lang] = Lang::ALL.split_at(NUM_MODEL_LANGS).0;
 
 /// Which model columns score a script's text.
 #[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
@@ -24,8 +33,8 @@ impl ScriptGroup {
     pub fn languages(self) -> &'static [Lang] {
         match self {
             ScriptGroup::Cyrillic => &Lang::ALL[..21],
-            ScriptGroup::Latin => &Lang::ALL[21..26],
-            ScriptGroup::Direct => &Lang::ALL[26..NUM_LANGS],
+            ScriptGroup::Latin => &Lang::ALL[21..NUM_MODEL_LANGS],
+            ScriptGroup::Direct => &Lang::ALL[NUM_MODEL_LANGS..NUM_LANGS],
         }
     }
 
@@ -35,8 +44,8 @@ impl ScriptGroup {
     pub const fn column_range(self) -> std::ops::Range<usize> {
         match self {
             ScriptGroup::Cyrillic => 0..21,
-            ScriptGroup::Latin => 21..26,
-            ScriptGroup::Direct => 26..NUM_LANGS,
+            ScriptGroup::Latin => 21..NUM_MODEL_LANGS,
+            ScriptGroup::Direct => NUM_MODEL_LANGS..NUM_LANGS,
         }
     }
 
@@ -91,10 +100,16 @@ impl Route {
 pub struct ScriptCounts {
     pub(crate) latin: usize,
     pub(crate) cyrillic: usize,
+    pub(crate) han: usize,
     pub(crate) devanagari: usize,
     pub(crate) arabic: usize,
+    pub(crate) armenian: usize,
+    pub(crate) georgian: usize,
+    pub(crate) hangul: usize,
+    pub(crate) greek: usize,
+    pub(crate) hebrew: usize,
+    pub(crate) thai: usize,
     pub(crate) kana: usize,
-    pub(crate) han: usize,
 }
 
 impl ScriptCounts {
@@ -106,10 +121,16 @@ impl ScriptCounts {
             match script {
                 Script::Latin => self.latin += 1,
                 Script::Cyrillic => self.cyrillic += 1,
+                Script::Han => self.han += 1,
                 Script::Devanagari => self.devanagari += 1,
                 Script::Arabic => self.arabic += 1,
+                Script::Armenian => self.armenian += 1,
+                Script::Georgian => self.georgian += 1,
+                Script::Hangul => self.hangul += 1,
+                Script::Greek => self.greek += 1,
+                Script::Hebrew => self.hebrew += 1,
+                Script::Thai => self.thai += 1,
                 Script::Kana => self.kana += 1,
-                Script::Han => self.han += 1,
             }
         }
     }
@@ -117,17 +138,44 @@ impl ScriptCounts {
     /// Where these counts send the text. Kana is decisive for Japanese
     /// even when kanji dominates the letter count; otherwise the script
     /// with the most letters wins. Mixed-script ties go to the later
-    /// candidate in declaration order (Han > Cyrillic > Latin): a document
-    /// split between scripts more often carries the rarer script's unique
-    /// words.
+    /// candidate in declaration order (Latin < Cyrillic < Han < Devanagari <
+    /// Arabic < Armenian < Georgian < Hangul < Greek < Hebrew < Thai): a
+    /// document split between scripts more often carries the rarer script's
+    /// unique words.
     pub fn route(&self) -> Route {
         if self.kana > 0 {
             return Route::Direct(Lang::Jpn);
+        }
+        let rare_any = self.han
+            | self.devanagari
+            | self.arabic
+            | self.armenian
+            | self.georgian
+            | self.hangul
+            | self.greek
+            | self.hebrew
+            | self.thai;
+        if rare_any == 0 {
+            return if self.cyrillic >= self.latin && self.cyrillic > 0 {
+                Route::Group(ScriptGroup::Cyrillic)
+            } else if self.latin > 0 {
+                Route::Group(ScriptGroup::Latin)
+            } else {
+                Route::Unknown
+            };
         }
         let candidates = [
             (Script::Latin, self.latin),
             (Script::Cyrillic, self.cyrillic),
             (Script::Han, self.han),
+            (Script::Devanagari, self.devanagari),
+            (Script::Arabic, self.arabic),
+            (Script::Armenian, self.armenian),
+            (Script::Georgian, self.georgian),
+            (Script::Hangul, self.hangul),
+            (Script::Greek, self.greek),
+            (Script::Hebrew, self.hebrew),
+            (Script::Thai, self.thai),
         ];
         if let Some((best, _)) = candidates
             .iter()
@@ -139,14 +187,16 @@ impl ScriptCounts {
                 Script::Latin => Route::Group(ScriptGroup::Latin),
                 Script::Cyrillic => Route::Group(ScriptGroup::Cyrillic),
                 Script::Han => Route::Direct(Lang::Cmn),
-                _ => unreachable!("only Latin/Cyrillic/Han are candidates"),
+                Script::Devanagari => Route::Direct(Lang::Hin),
+                Script::Arabic => Route::Direct(Lang::Ara),
+                Script::Armenian => Route::Direct(Lang::Hye),
+                Script::Georgian => Route::Direct(Lang::Kat),
+                Script::Hangul => Route::Direct(Lang::Kor),
+                Script::Greek => Route::Direct(Lang::Ell),
+                Script::Hebrew => Route::Direct(Lang::Heb),
+                Script::Thai => Route::Direct(Lang::Tha),
+                Script::Kana => unreachable!("kana handled above"),
             };
-        }
-        if self.devanagari > 0 {
-            return Route::Direct(Lang::Hin);
-        }
-        if self.arabic > 0 {
-            return Route::Direct(Lang::Ara);
         }
         Route::Unknown
     }
@@ -184,7 +234,24 @@ mod tests {
         assert_eq!(route("北京是中国的首都"), Route::Direct(Lang::Cmn));
         assert_eq!(route("नमस्ते दुनिया"), Route::Direct(Lang::Hin));
         assert_eq!(route("مرحبا بالعالم"), Route::Direct(Lang::Ara));
+        assert_eq!(route("Բարև աշխարհ"), Route::Direct(Lang::Hye));
+        assert_eq!(route("გამარჯობა მსოფლიო"), Route::Direct(Lang::Kat));
+        assert_eq!(route("안녕하세요 세계"), Route::Direct(Lang::Kor));
+        assert_eq!(route("Γεια σου κόσμε"), Route::Direct(Lang::Ell));
+        assert_eq!(route("שלום עולם"), Route::Direct(Lang::Heb));
+        assert_eq!(route("สวัสดีชาวโลก"), Route::Direct(Lang::Tha));
         assert_eq!(route("12345 !!!"), Route::Unknown);
+    }
+
+    #[test]
+    fn mixed_rare_scripts_follow_majority_and_ties() {
+        assert_eq!(route("안녕하세요 Apple"), Route::Direct(Lang::Kor));
+        assert_eq!(
+            route("Число π равно примерно трём"),
+            Route::Group(ScriptGroup::Cyrillic)
+        );
+        assert_eq!(route("aб"), Route::Group(ScriptGroup::Cyrillic));
+        assert_eq!(route("abc я"), Route::Group(ScriptGroup::Latin));
     }
 
     #[test]
@@ -200,6 +267,12 @@ mod tests {
         assert_eq!(route("北京是中国的首都").script(), Some(Script::Han));
         assert_eq!(route("नमस्ते दुनिया").script(), Some(Script::Devanagari));
         assert_eq!(route("مرحبا بالعالم").script(), Some(Script::Arabic));
+        assert_eq!(route("Բարև աշխարհ").script(), Some(Script::Armenian));
+        assert_eq!(route("გამარჯობა მსოფლიო").script(), Some(Script::Georgian));
+        assert_eq!(route("안녕하세요 세계").script(), Some(Script::Hangul));
+        assert_eq!(route("Γεια σου κόσμε").script(), Some(Script::Greek));
+        assert_eq!(route("שלום עולם").script(), Some(Script::Hebrew));
+        assert_eq!(route("สวัสดีชาวโลก").script(), Some(Script::Thai));
         assert_eq!(route("12345 !!!").script(), None);
         assert_eq!(ScriptGroup::Direct.script(), None);
     }
@@ -216,8 +289,9 @@ mod tests {
     #[test]
     fn groups_are_contiguous_and_script_derived() {
         assert_eq!(ScriptGroup::Cyrillic.languages().len(), 21);
-        assert_eq!(ScriptGroup::Latin.languages().len(), 5);
-        assert_eq!(ScriptGroup::Direct.languages().len(), 4);
+        assert_eq!(ScriptGroup::Latin.languages().len(), 11);
+        assert_eq!(ScriptGroup::Direct.languages().len(), 10);
+        assert_eq!(MODEL_LANGS.len(), NUM_MODEL_LANGS);
         assert_eq!(Lang::ALL.len(), NUM_LANGS);
         // Every language sits in the group its script implies, and each
         // group's languages are contiguous in Lang::ALL.

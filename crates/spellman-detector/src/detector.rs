@@ -15,7 +15,7 @@ use std::fmt;
 use std::path::Path;
 
 use fearless_simd::Level;
-use spellman_language::{Lang, NUM_LANGS, Script};
+use spellman_language::{Lang, Script};
 
 use crate::Detection;
 use crate::features::FeatureConfig;
@@ -81,10 +81,14 @@ pub struct Detector {
     /// `[D]` 32-byte aligned rows (`D = 2^log2_d`), trailing columns zeroed.
     /// Padding row `D` is dropped because CPU inference gathers no padding.
     table: Vec<TableRow>,
-    /// Per-column scales, padded with `0.0` in `[NUM_LANGS..TABLE_COLS]`.
+    /// Language mapped to each table column (`[num_cols..TABLE_COLS]` is `None`).
+    col_langs: [Option<Lang>; TABLE_COLS],
+    /// Number of active columns loaded from the model (`1..=TABLE_COLS`).
+    num_cols: usize,
+    /// Per-column scales, padded with `0.0` in `[num_cols..TABLE_COLS]`.
     scales: [f32; TABLE_COLS],
     /// Per-column bias, padded with `f32::NEG_INFINITY` in
-    /// `[NUM_LANGS..TABLE_COLS]` so padding lanes never win argmax and
+    /// `[num_cols..TABLE_COLS]` so padding lanes never win argmax and
     /// contribute `0.0` to the softmax denominator.
     bias: [f32; TABLE_COLS],
     theta: f32,
@@ -105,23 +109,34 @@ impl Detector {
 
     /// Build a detector from an already-loaded [`Model`].
     pub fn from_model(model: Model) -> Self {
+        let num_cols = model.languages.len();
+        assert!(
+            (1..=TABLE_COLS).contains(&num_cols),
+            "model column count {num_cols} must be in 1..={TABLE_COLS}"
+        );
         let d = 1usize << model.log2_d;
         let mut table = vec![TableRow::default(); d];
         for (dst, src) in table
             .iter_mut()
-            .zip(model.table.q.as_chunks::<NUM_LANGS>().0.iter().take(d))
+            .zip(model.table.q.chunks_exact(num_cols).take(d))
         {
-            dst.0[..NUM_LANGS].copy_from_slice(src);
+            dst.0[..num_cols].copy_from_slice(src);
         }
 
+        let mut col_langs = [None; TABLE_COLS];
+        for (dst, &lang) in col_langs.iter_mut().zip(&model.languages) {
+            *dst = Some(lang);
+        }
         let mut scales = [0.0f32; TABLE_COLS];
-        scales[..NUM_LANGS].copy_from_slice(&model.table.scales);
+        scales[..num_cols].copy_from_slice(&model.table.scales);
         let mut bias = [f32::NEG_INFINITY; TABLE_COLS];
-        bias[..NUM_LANGS].copy_from_slice(&model.bias);
+        bias[..num_cols].copy_from_slice(&model.bias);
         let theta = model.metadata.theta;
 
         Detector {
             table,
+            col_langs,
+            num_cols,
             scales,
             bias,
             theta,
@@ -212,7 +227,7 @@ impl Detector {
                             &self.scales,
                             &self.bias,
                         );
-                        let lang = Lang::ALL.get(best_id).copied()?;
+                        let lang = self.col_langs.get(best_id).copied().flatten()?;
                         Some(Detection {
                             lang,
                             script,
@@ -221,17 +236,18 @@ impl Detector {
                         })
                     }
                     Some(mut sums) => {
-                        for ((dst, &raw), &scale) in sums
+                        for ((dst, &raw), &scale) in sums[..self.num_cols]
                             .iter_mut()
-                            .zip(&state.acc)
-                            .zip(&self.scales[..NUM_LANGS])
+                            .zip(&state.acc[..self.num_cols])
+                            .zip(&self.scales[..self.num_cols])
                         {
                             *dst += raw as f32 * scale;
                         }
                         pooled_to_detection(
-                            &sums,
+                            &sums[..self.num_cols],
                             state.total_tokens,
-                            &self.bias[..NUM_LANGS],
+                            &self.bias[..self.num_cols],
+                            &self.col_langs[..self.num_cols],
                             self.theta,
                             script,
                         )
@@ -252,7 +268,7 @@ impl Detector {
             let acc: [i32; TABLE_COLS] = simd::accumulate_tokens(self.level, &self.table, tokens);
             let (best_id, confidence) =
                 simd::readout_softmax(self.level, &acc, tokens.len(), &self.scales, &self.bias);
-            let lang = Lang::ALL.get(best_id).copied()?;
+            let lang = self.col_langs.get(best_id).copied().flatten()?;
             return Some(Detection {
                 lang,
                 script,
@@ -261,17 +277,22 @@ impl Detector {
             });
         }
 
-        let mut sums = [0.0f32; NUM_LANGS];
+        let mut sums = [0.0f32; TABLE_COLS];
         for chunk in tokens.chunks(I32_CHUNK_LEN) {
             let acc: [i32; TABLE_COLS] = simd::accumulate_tokens(self.level, &self.table, chunk);
-            for ((dst, &raw), &scale) in sums.iter_mut().zip(&acc).zip(&self.scales[..NUM_LANGS]) {
+            for ((dst, &raw), &scale) in sums[..self.num_cols]
+                .iter_mut()
+                .zip(&acc[..self.num_cols])
+                .zip(&self.scales[..self.num_cols])
+            {
                 *dst += raw as f32 * scale;
             }
         }
         pooled_to_detection(
-            &sums,
+            &sums[..self.num_cols],
             tokens.len(),
-            &self.bias[..NUM_LANGS],
+            &self.bias[..self.num_cols],
+            &self.col_langs[..self.num_cols],
             self.theta,
             script,
         )
@@ -283,7 +304,7 @@ struct FusedAccum {
     acc: [i32; TABLE_COLS],
     total_tokens: usize,
     chunk_tokens: usize,
-    overflow_sums: Option<[f32; NUM_LANGS]>,
+    overflow_sums: Option<[f32; TABLE_COLS]>,
 }
 
 impl Default for FusedAccum {
@@ -301,11 +322,12 @@ impl FusedAccum {
     #[inline(never)]
     fn flush(&mut self, detector: &Detector, keys: &[u64], tok_buf: &mut [u32]) {
         if self.chunk_tokens + keys.len() > I32_CHUNK_LEN {
-            let sums = self.overflow_sums.get_or_insert([0.0f32; NUM_LANGS]);
-            for ((dst, &raw), &scale) in sums
+            let n = detector.num_cols;
+            let sums = self.overflow_sums.get_or_insert([0.0f32; TABLE_COLS]);
+            for ((dst, &raw), &scale) in sums[..n]
                 .iter_mut()
-                .zip(&self.acc)
-                .zip(&detector.scales[..NUM_LANGS])
+                .zip(&self.acc[..n])
+                .zip(&detector.scales[..n])
             {
                 *dst += raw as f32 * scale;
             }
@@ -348,17 +370,19 @@ impl FusedAccum {
 /// Tracks `best_id` alongside `max` so no `exps` array or argmax pass is needed.
 #[inline]
 fn pooled_to_detection(
-    sums: &[f32; NUM_LANGS],
+    sums: &[f32],
     count: usize,
     bias: &[f32],
+    col_langs: &[Option<Lang>],
     theta: f32,
     script: Script,
 ) -> Option<Detection> {
     let inv = if count > 0 { 1.0 / count as f32 } else { 0.0 };
-    let mut logits = [0.0f32; NUM_LANGS];
+    let n = sums.len();
+    let mut logits = [0.0f32; TABLE_COLS];
     let mut best_id = 0usize;
     let mut max = f32::NEG_INFINITY;
-    for (i, ((l, &s), &b)) in logits.iter_mut().zip(sums).zip(bias).enumerate() {
+    for (i, ((l, &s), &b)) in logits[..n].iter_mut().zip(sums).zip(bias).enumerate() {
         let v = s * inv + b;
         *l = v;
         if v.total_cmp(&max).is_ge() {
@@ -368,11 +392,11 @@ fn pooled_to_detection(
     }
 
     let mut sum = 0.0f32;
-    for &l in &logits {
+    for &l in &logits[..n] {
         sum += (l - max).exp();
     }
     let confidence = 1.0 / sum;
-    let lang = Lang::ALL.get(best_id).copied()?;
+    let lang = col_langs.get(best_id).copied().flatten()?;
     Some(Detection {
         lang,
         script,
@@ -402,16 +426,30 @@ mod tests {
             Route::Unknown => None,
             Route::Group(group) => {
                 let script = group.script()?;
+                let num_cols = model.languages.len();
                 let toks = bucket_tokens(text, &model.features, &model.hasher, model.log2_d);
-                let mut sums = [0.0f32; NUM_LANGS];
+                let mut sums = [0.0f32; TABLE_COLS];
                 for t in &toks {
-                    let row = &model.table.q[t.bucket as usize * NUM_LANGS..][..NUM_LANGS];
+                    let row = &model.table.q[t.bucket as usize * num_cols..][..num_cols];
                     let sign = if t.neg { -1.0f32 } else { 1.0f32 };
-                    for ((acc, &q), &scale) in sums.iter_mut().zip(row).zip(&model.table.scales) {
+                    for ((acc, &q), &scale) in sums[..num_cols]
+                        .iter_mut()
+                        .zip(row)
+                        .zip(&model.table.scales)
+                    {
                         *acc += sign * (q as f32) * scale;
                     }
                 }
-                pooled_to_detection(&sums, toks.len(), &model.bias, model.metadata.theta, script)
+                let col_langs: Vec<Option<Lang>> =
+                    model.languages.iter().copied().map(Some).collect();
+                pooled_to_detection(
+                    &sums[..num_cols],
+                    toks.len(),
+                    &model.bias,
+                    &col_langs,
+                    model.metadata.theta,
+                    script,
+                )
             }
         }
     }
@@ -433,24 +471,30 @@ mod tests {
         let cmn = det.detect("北京是中国的首都").unwrap();
         let hin = det.detect("नमस्ते दुनिया").unwrap();
         let ara = det.detect("مرحبا بالعالم").unwrap();
+        let hye = det.detect("Բարև աշխարհ").unwrap();
+        let kat = det.detect("გამარჯობა მსოფლიო").unwrap();
+        let kor = det.detect("안녕하세요 세계").unwrap();
+        let ell = det.detect("Γεια σου κόσμε").unwrap();
+        let heb = det.detect("שלום עולם").unwrap();
+        let tha = det.detect("สวัสดีชาวโลก").unwrap();
         let unk = det.detect("12345");
 
         assert_eq!(cyr.script, Script::Cyrillic);
         assert_eq!(lat.script, Script::Latin);
 
-        assert_eq!(jpn.lang, Lang::Jpn);
-        assert_eq!(jpn.script, Script::Kana);
+        assert_eq!((jpn.lang, jpn.script), (Lang::Jpn, Script::Kana));
         assert_eq!(jpn.confidence, 1.0);
         assert!(!jpn.is_uncertain);
 
-        assert_eq!(cmn.lang, Lang::Cmn);
-        assert_eq!(cmn.script, Script::Han);
-
-        assert_eq!(hin.lang, Lang::Hin);
-        assert_eq!(hin.script, Script::Devanagari);
-
-        assert_eq!(ara.lang, Lang::Ara);
-        assert_eq!(ara.script, Script::Arabic);
+        assert_eq!((cmn.lang, cmn.script), (Lang::Cmn, Script::Han));
+        assert_eq!((hin.lang, hin.script), (Lang::Hin, Script::Devanagari));
+        assert_eq!((ara.lang, ara.script), (Lang::Ara, Script::Arabic));
+        assert_eq!((hye.lang, hye.script), (Lang::Hye, Script::Armenian));
+        assert_eq!((kat.lang, kat.script), (Lang::Kat, Script::Georgian));
+        assert_eq!((kor.lang, kor.script), (Lang::Kor, Script::Hangul));
+        assert_eq!((ell.lang, ell.script), (Lang::Ell, Script::Greek));
+        assert_eq!((heb.lang, heb.script), (Lang::Heb, Script::Hebrew));
+        assert_eq!((tha.lang, tha.script), (Lang::Tha, Script::Thai));
 
         assert_eq!(unk, None);
 
@@ -548,15 +592,16 @@ mod tests {
             state ^= state << 17;
             state
         };
-        let mut q = vec![0i8; (d + 1) * NUM_LANGS];
-        for v in &mut q[..d * NUM_LANGS] {
+        use crate::route::{MODEL_LANGS, NUM_MODEL_LANGS};
+        let mut q = vec![0i8; (d + 1) * NUM_MODEL_LANGS];
+        for v in &mut q[..d * NUM_MODEL_LANGS] {
             *v = (next() & 0xff) as i8;
         }
         let model = Model {
             metadata: ModelMetadata {
                 format: "spellman-model".into(),
                 version: 3,
-                languages: Lang::ALL.iter().map(|l| l.code().to_string()).collect(),
+                languages: MODEL_LANGS.iter().map(|l| l.code().to_string()).collect(),
                 log2_d,
                 hash: "fmix32".into(),
                 seed: 0x9E37_79B9,
@@ -570,11 +615,12 @@ mod tests {
                     scheme: "column".into(),
                 },
             },
+            languages: MODEL_LANGS.to_vec(),
             table: crate::model::ColumnInt8 {
                 q,
-                scales: vec![0.01f32; NUM_LANGS],
+                scales: vec![0.01f32; NUM_MODEL_LANGS],
             },
-            bias: vec![0.0f32; NUM_LANGS],
+            bias: vec![0.0f32; NUM_MODEL_LANGS],
             log2_d,
             features: FeatureConfig { n_min: 1, n_max: 5 },
             hasher: FeatureHasher::default(),

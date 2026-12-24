@@ -34,7 +34,7 @@ pub mod route;
 pub mod simd;
 
 pub use detector::{Detector, DetectorError};
-pub use route::{Route, ScriptGroup};
+pub use route::{MODEL_LANGS, NUM_MODEL_LANGS, Route, ScriptGroup};
 
 // The language inventory is re-exported wholesale so callers never need a
 // direct `spellman-language` dependency: two versions of that crate in one
@@ -111,7 +111,9 @@ mod tests {
         assert_eq!(lang.flag(), "🇰🇿");
         assert_eq!(char_script('қ'), Some(Script::Cyrillic));
         assert_eq!(Lang::ALL.len(), NUM_LANGS);
-        assert_eq!(Script::ALL.len(), 6);
+        assert_eq!(MODEL_LANGS.len(), NUM_MODEL_LANGS);
+        assert_eq!(NUM_MODEL_LANGS, 32);
+        assert_eq!(Script::ALL.len(), 12);
         assert_eq!(Script::Cyrillic.code(), "Cyrl");
         assert_eq!(Script::Cyrillic.iso_15924(), "Cyrl");
         assert_eq!(Script::Cyrillic.name(), "Cyrillic");

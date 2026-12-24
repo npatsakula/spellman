@@ -36,7 +36,7 @@ fn detect_par(detector: &Detector, texts: &[&str]) -> Vec<Option<Detection>> {
 #[command(
     name = "spellman",
     version,
-    about = "Cyrillic-optimized language detection (30 classes, folded fastText-style model, SIMD CPU inference)"
+    about = "Cyrillic-optimized language detection (42 languages: 32 trained in a 32-byte SIMD row + 10 direct-script)"
 )]
 struct Cli {
     /// Model directory (model.json + model.safetensors), or

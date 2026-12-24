@@ -5,7 +5,7 @@
 
 use fearless_simd::{Level, Simd, SimdBase, SimdFloat, dispatch, f32x8};
 use rayon::prelude::*;
-use spellman_detector::NUM_LANGS;
+use spellman_detector::NUM_MODEL_LANGS;
 use spellman_detector::features::LEXICAL_FLAG;
 
 /// One scatter entry routed to an embedding stripe.
@@ -142,7 +142,12 @@ fn dot_impl<S: Simd>(simd: S, a: &[f32], b: &[f32]) -> f32 {
 }
 
 /// Compute logits and softmax probabilities for one pooled embedding vector.
-pub fn head_forward_probs(level: Level, pooled: &[f32], w: &[f32], b: &[f32]) -> [f32; NUM_LANGS] {
+pub fn head_forward_probs(
+    level: Level,
+    pooled: &[f32],
+    w: &[f32],
+    b: &[f32],
+) -> [f32; NUM_MODEL_LANGS] {
     dispatch!(level, simd => head_forward_probs_impl(simd, pooled, w, b))
 }
 
@@ -152,11 +157,11 @@ fn head_forward_probs_impl<S: Simd>(
     pooled: &[f32],
     w: &[f32],
     b: &[f32],
-) -> [f32; NUM_LANGS] {
+) -> [f32; NUM_MODEL_LANGS] {
     let dim = pooled.len();
-    let mut logits = [0.0f32; NUM_LANGS];
+    let mut logits = [0.0f32; NUM_MODEL_LANGS];
     let mut max = f32::NEG_INFINITY;
-    for c in 0..NUM_LANGS {
+    for c in 0..NUM_MODEL_LANGS {
         let row = &w[c * dim..(c + 1) * dim];
         let v = dot_impl(simd, row, pooled) + b[c];
         logits[c] = v;
@@ -164,9 +169,9 @@ fn head_forward_probs_impl<S: Simd>(
             max = v;
         }
     }
-    let mut probs = [0.0f32; NUM_LANGS];
+    let mut probs = [0.0f32; NUM_MODEL_LANGS];
     let mut sum = 0.0f32;
-    for c in 0..NUM_LANGS {
+    for c in 0..NUM_MODEL_LANGS {
         let e = (logits[c] - max).exp();
         probs[c] = e;
         sum += e;
@@ -178,7 +183,7 @@ fn head_forward_probs_impl<S: Simd>(
     probs
 }
 
-/// Read-only view of linear head parameters (`W: [NUM_LANGS, dim]`, `b: [NUM_LANGS]`).
+/// Read-only view of linear head parameters (`W: [NUM_MODEL_LANGS, dim]`, `b: [NUM_MODEL_LANGS]`).
 #[derive(Copy, Clone, Debug)]
 pub struct HeadView<'a> {
     pub w: &'a [f32],
@@ -275,7 +280,7 @@ fn head_forward_backward_impl<S: Simd>(
     d_pooled_scaled: &mut [f32],
 ) -> f64 {
     let dim = pooled.len();
-    let mut logits = [0.0f32; NUM_LANGS];
+    let mut logits = [0.0f32; NUM_MODEL_LANGS];
     let mut max = f32::NEG_INFINITY;
     for (c, logit) in logits.iter_mut().enumerate() {
         let row = &head.w[c * dim..(c + 1) * dim];
@@ -285,7 +290,7 @@ fn head_forward_backward_impl<S: Simd>(
             max = v;
         }
     }
-    let mut exps = [0.0f32; NUM_LANGS];
+    let mut exps = [0.0f32; NUM_MODEL_LANGS];
     let mut sum = 0.0f32;
     for (e_out, &logit) in exps.iter_mut().zip(&logits) {
         let e = (logit - max).exp();
@@ -614,12 +619,12 @@ fn adamw_dense_slice_impl<S: Simd>(
 }
 
 /// Fold `P = E · W^T` in parallel with SIMD dot products, returning
-/// `[D + 1, NUM_LANGS]` with padding row `D` zeroed.
+/// `[D + 1, NUM_MODEL_LANGS]` with padding row `D` zeroed.
 pub fn fold_matmul_par(level: Level, emb: &[f32], w: &[f32], dim: usize) -> Vec<f32> {
     let d = emb.len() / dim;
-    let mut p = vec![0.0f32; (d + 1) * NUM_LANGS];
-    p[..d * NUM_LANGS]
-        .par_chunks_exact_mut(NUM_LANGS)
+    let mut p = vec![0.0f32; (d + 1) * NUM_MODEL_LANGS];
+    p[..d * NUM_MODEL_LANGS]
+        .par_chunks_exact_mut(NUM_MODEL_LANGS)
         .enumerate()
         .for_each(|(r, dst_row)| {
             let e_row = &emb[r * dim..(r + 1) * dim];

@@ -25,17 +25,29 @@ pub enum Script {
     Cyrillic,
     Devanagari,
     Arabic,
+    Armenian,
+    Georgian,
+    Hangul,
+    Greek,
+    Hebrew,
+    Thai,
     Han,
     Kana,
 }
 
 impl Script {
     /// All supported scripts.
-    pub const ALL: [Script; 6] = [
+    pub const ALL: [Script; 12] = [
         Script::Latin,
         Script::Cyrillic,
         Script::Devanagari,
         Script::Arabic,
+        Script::Armenian,
+        Script::Georgian,
+        Script::Hangul,
+        Script::Greek,
+        Script::Hebrew,
+        Script::Thai,
         Script::Han,
         Script::Kana,
     ];
@@ -50,6 +62,12 @@ impl Script {
             Script::Cyrillic => "Cyrl",
             Script::Devanagari => "Deva",
             Script::Arabic => "Arab",
+            Script::Armenian => "Armn",
+            Script::Georgian => "Geor",
+            Script::Hangul => "Hang",
+            Script::Greek => "Grek",
+            Script::Hebrew => "Hebr",
+            Script::Thai => "Thai",
             Script::Han => "Hani",
             Script::Kana => "Jpan",
         }
@@ -67,6 +85,12 @@ impl Script {
             Script::Cyrillic => "Cyrillic",
             Script::Devanagari => "Devanagari",
             Script::Arabic => "Arabic",
+            Script::Armenian => "Armenian",
+            Script::Georgian => "Georgian",
+            Script::Hangul => "Hangul",
+            Script::Greek => "Greek",
+            Script::Hebrew => "Hebrew",
+            Script::Thai => "Thai",
             Script::Han => "Han",
             Script::Kana => "Kana",
         }
@@ -109,9 +133,15 @@ impl fmt::Display for Script {
 pub const fn char_script(c: char) -> Option<Script> {
     let script = match c as u32 {
         0x41..=0x5A | 0x61..=0x7A | 0xC0..=0x24F | 0x1E00..=0x1EFF => Script::Latin,
+        0x0370..=0x03FF | 0x1F00..=0x1FFF => Script::Greek,
         0x0400..=0x052F | 0x2DE0..=0x2DFF | 0xA640..=0xA69F => Script::Cyrillic,
-        0x0900..=0x097F => Script::Devanagari,
+        0x0530..=0x058F | 0xFB13..=0xFB17 => Script::Armenian,
+        0x0590..=0x05FF | 0xFB1D..=0xFB4F => Script::Hebrew,
         0x0600..=0x06FF | 0x0750..=0x077F | 0xFB50..=0xFDFF | 0xFE70..=0xFEFF => Script::Arabic,
+        0x0900..=0x097F => Script::Devanagari,
+        0x0E00..=0x0E7F => Script::Thai,
+        0x10A0..=0x10FF | 0x1C90..=0x1CBF | 0x2D00..=0x2D2F => Script::Georgian,
+        0x1100..=0x11FF | 0x3130..=0x318F | 0xA960..=0xA97F | 0xAC00..=0xD7FF => Script::Hangul,
         0x3040..=0x309F | 0x30A0..=0x30FF | 0x31F0..=0x31FF | 0xFF66..=0xFF9D => Script::Kana,
         0x3400..=0x4DBF | 0x4E00..=0x9FFF | 0xF900..=0xFAFF => Script::Han,
         _ => return None,
@@ -657,8 +687,98 @@ crate::languages! {
             Rus: "Немецкий",
         },
     },
-    // Direct-script languages (model columns 26..30; resolved by the router,
-    // never a trained argmax target)
+    Aze {
+        iso1:    Some("az"),
+        iso3:    "aze",
+        nllb:    &["azj_Latn", "azj_Cyrl"],
+        name:    "Azerbaijani",
+        scripts: &[Script::Latin, Script::Cyrillic],
+        flag:    "🇦🇿",
+        names:   {
+            Cmn: "阿塞拜疆语",
+            Deu: "Aserbaidschanisch",
+            Hin: "अज़रबैजानी",
+            Spa: "azerbaiyano",
+            Rus: "Азербайджанский",
+        },
+    },
+    Tur {
+        iso1:    Some("tr"),
+        iso3:    "tur",
+        nllb:    &["tur_Latn"],
+        name:    "Turkish",
+        scripts: &[Script::Latin],
+        flag:    "🇹🇷",
+        names:   {
+            Cmn: "土耳其语",
+            Deu: "Türkisch",
+            Hin: "तुर्की",
+            Spa: "turco",
+            Rus: "Турецкий",
+        },
+    },
+    Ita {
+        iso1:    Some("it"),
+        iso3:    "ita",
+        nllb:    &["ita_Latn"],
+        name:    "Italian",
+        scripts: &[Script::Latin],
+        flag:    "🇮🇹",
+        names:   {
+            Cmn: "意大利语",
+            Deu: "Italienisch",
+            Hin: "इतालवी",
+            Spa: "italiano",
+            Rus: "Итальянский",
+        },
+    },
+    Pol {
+        iso1:    Some("pl"),
+        iso3:    "pol",
+        nllb:    &["pol_Latn"],
+        name:    "Polish",
+        scripts: &[Script::Latin],
+        flag:    "🇵🇱",
+        names:   {
+            Cmn: "波兰语",
+            Deu: "Polnisch",
+            Hin: "पोलिश",
+            Spa: "polaco",
+            Rus: "Польский",
+        },
+    },
+    Tuk {
+        iso1:    Some("tk"),
+        iso3:    "tuk",
+        nllb:    &["tuk_Latn", "tuk_Cyrl"],
+        name:    "Turkmen",
+        scripts: &[Script::Latin, Script::Cyrillic],
+        flag:    "🇹🇲",
+        names:   {
+            Cmn: "土库曼语",
+            Deu: "Turkmenisch",
+            Hin: "तुर्कमेन",
+            Spa: "turcomano",
+            Rus: "Туркменский",
+        },
+    },
+    Ron {
+        iso1:    Some("ro"),
+        iso3:    "ron",
+        nllb:    &["ron_Latn"],
+        name:    "Romanian",
+        scripts: &[Script::Latin],
+        flag:    "🇷🇴",
+        names:   {
+            Cmn: "罗马尼亚语",
+            Deu: "Rumänisch",
+            Hin: "रोमानियाई",
+            Spa: "rumano",
+            Rus: "Румынский",
+        },
+    },
+    // Direct-script languages (indices 32..42; resolved by the router and
+    // excluded from the 32-column folded score table)
     Cmn {
         iso1:    Some("zh"),
         iso3:    "cmn",
@@ -721,6 +841,96 @@ crate::languages! {
             Hin: "अरबी",
             Spa: "árabe",
             Rus: "Арабский",
+        },
+    },
+    Hye {
+        iso1:    Some("hy"),
+        iso3:    "hye",
+        nllb:    &["hye_Armn"],
+        name:    "Armenian",
+        scripts: &[Script::Armenian],
+        flag:    "🇦🇲",
+        names:   {
+            Cmn: "亚美尼亚语",
+            Deu: "Armenisch",
+            Hin: "अर्मेनियाई",
+            Spa: "armenio",
+            Rus: "Армянский",
+        },
+    },
+    Kat {
+        iso1:    Some("ka"),
+        iso3:    "kat",
+        nllb:    &["kat_Geor"],
+        name:    "Georgian",
+        scripts: &[Script::Georgian],
+        flag:    "🇬🇪",
+        names:   {
+            Cmn: "格鲁吉亚语",
+            Deu: "Georgisch",
+            Hin: "जॉर्जियाई",
+            Spa: "georgiano",
+            Rus: "Грузинский",
+        },
+    },
+    Kor {
+        iso1:    Some("ko"),
+        iso3:    "kor",
+        nllb:    &["kor_Hang"],
+        name:    "Korean",
+        scripts: &[Script::Hangul],
+        flag:    "🇰🇷",
+        names:   {
+            Cmn: "韩语",
+            Deu: "Koreanisch",
+            Hin: "कोरियाई",
+            Spa: "coreano",
+            Rus: "Корейский",
+        },
+    },
+    Ell {
+        iso1:    Some("el"),
+        iso3:    "ell",
+        nllb:    &["ell_Grek"],
+        name:    "Greek",
+        scripts: &[Script::Greek],
+        flag:    "🇬🇷",
+        names:   {
+            Cmn: "希腊语",
+            Deu: "Griechisch",
+            Hin: "यूनानी",
+            Spa: "griego",
+            Rus: "Греческий",
+        },
+    },
+    Heb {
+        iso1:    Some("he"),
+        iso3:    "heb",
+        nllb:    &["heb_Hebr"],
+        name:    "Hebrew",
+        scripts: &[Script::Hebrew],
+        flag:    "🇮🇱",
+        names:   {
+            Cmn: "希伯来语",
+            Deu: "Hebräisch",
+            Hin: "हिब्रू",
+            Spa: "hebreo",
+            Rus: "Иврит",
+        },
+    },
+    Tha {
+        iso1:    Some("th"),
+        iso3:    "tha",
+        nllb:    &["tha_Thai"],
+        name:    "Thai",
+        scripts: &[Script::Thai],
+        flag:    "🇹🇭",
+        names:   {
+            Cmn: "泰语",
+            Deu: "Thailändisch",
+            Hin: "थाई",
+            Spa: "tailandés",
+            Rus: "Тайский",
         },
     },
 }
@@ -794,9 +1004,12 @@ mod tests {
             assert_eq!(lang.to_string(), lang.code());
         }
         assert_eq!(NUM_LANGS, Lang::ALL.len());
+        assert_eq!(NUM_LANGS, 42);
         assert_eq!(Lang::Rus.index(), 0);
         assert_eq!(Lang::Eng.index(), 21);
-        assert_eq!(Lang::Ara.index(), 29);
+        assert_eq!(Lang::Ron.index(), 31);
+        assert_eq!(Lang::Cmn.index(), 32);
+        assert_eq!(Lang::Tha.index(), 41);
     }
 
     #[test]
@@ -923,16 +1136,25 @@ mod tests {
         for lang in Lang::ALL[..21].iter() {
             assert_eq!(lang.scripts()[0], Script::Cyrillic, "{}", lang.code());
         }
-        for lang in Lang::ALL[21..26].iter() {
+        for lang in Lang::ALL[21..32].iter() {
             assert_eq!(lang.scripts()[0], Script::Latin, "{}", lang.code());
         }
         for lang in [Lang::Srp, Lang::Kaz, Lang::Uzn] {
             assert_eq!(lang.scripts(), &[Script::Cyrillic, Script::Latin]);
         }
+        for lang in [Lang::Aze, Lang::Tuk] {
+            assert_eq!(lang.scripts(), &[Script::Latin, Script::Cyrillic]);
+        }
         assert_eq!(Lang::Cmn.scripts(), &[Script::Han]);
         assert_eq!(Lang::Jpn.scripts(), &[Script::Kana]);
         assert_eq!(Lang::Hin.scripts(), &[Script::Devanagari]);
         assert_eq!(Lang::Ara.scripts(), &[Script::Arabic]);
+        assert_eq!(Lang::Hye.scripts(), &[Script::Armenian]);
+        assert_eq!(Lang::Kat.scripts(), &[Script::Georgian]);
+        assert_eq!(Lang::Kor.scripts(), &[Script::Hangul]);
+        assert_eq!(Lang::Ell.scripts(), &[Script::Greek]);
+        assert_eq!(Lang::Heb.scripts(), &[Script::Hebrew]);
+        assert_eq!(Lang::Tha.scripts(), &[Script::Thai]);
     }
 
     #[test]
@@ -946,17 +1168,29 @@ mod tests {
         assert_eq!(char_script('北'), Some(Script::Han));
         assert_eq!(char_script('क'), Some(Script::Devanagari));
         assert_eq!(char_script('م'), Some(Script::Arabic));
+        assert_eq!(char_script('Ա'), Some(Script::Armenian));
+        assert_eq!(char_script('ა'), Some(Script::Georgian));
+        assert_eq!(char_script('한'), Some(Script::Hangul));
+        assert_eq!(char_script('Ω'), Some(Script::Greek));
+        assert_eq!(char_script('א'), Some(Script::Hebrew));
+        assert_eq!(char_script('ก'), Some(Script::Thai));
         assert_eq!(char_script('7'), None);
         assert_eq!(char_script('!'), None);
     }
 
     #[test]
     fn script_codes_round_trip() {
-        assert_eq!(Script::ALL.len(), 6);
+        assert_eq!(Script::ALL.len(), 12);
         assert_eq!(Script::Latin.code(), "Latn");
         assert_eq!(Script::Cyrillic.code(), "Cyrl");
         assert_eq!(Script::Devanagari.code(), "Deva");
         assert_eq!(Script::Arabic.code(), "Arab");
+        assert_eq!(Script::Armenian.code(), "Armn");
+        assert_eq!(Script::Georgian.code(), "Geor");
+        assert_eq!(Script::Hangul.code(), "Hang");
+        assert_eq!(Script::Greek.code(), "Grek");
+        assert_eq!(Script::Hebrew.code(), "Hebr");
+        assert_eq!(Script::Thai.code(), "Thai");
         assert_eq!(Script::Han.code(), "Hani");
         assert_eq!(Script::Kana.code(), "Jpan");
 
@@ -964,6 +1198,12 @@ mod tests {
         assert_eq!(Script::Cyrillic.name(), "Cyrillic");
         assert_eq!(Script::Devanagari.name(), "Devanagari");
         assert_eq!(Script::Arabic.name(), "Arabic");
+        assert_eq!(Script::Armenian.name(), "Armenian");
+        assert_eq!(Script::Georgian.name(), "Georgian");
+        assert_eq!(Script::Hangul.name(), "Hangul");
+        assert_eq!(Script::Greek.name(), "Greek");
+        assert_eq!(Script::Hebrew.name(), "Hebrew");
+        assert_eq!(Script::Thai.name(), "Thai");
         assert_eq!(Script::Han.name(), "Han");
         assert_eq!(Script::Kana.name(), "Kana");
 

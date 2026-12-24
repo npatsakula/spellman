@@ -1,9 +1,10 @@
 # spellman-detector
 
-Cyrillic-optimized language detection: 30 classes covering the G10 world
-languages plus ~20 Cyrillic-script languages, built to beat existing
-detectors on closely-related Cyrillic pairs (ru/be/uk, bg/mk/sr, kk/ky/tt/ba)
-in wild, short, real internet text — at whichlang-class CPU speed.
+Cyrillic-optimized language detection: 42 languages (21 Cyrillic and
+11 Latin in a 32-column folded table, plus 10 direct-script languages),
+built to beat existing detectors on closely-related Cyrillic pairs
+(ru/be/uk, bg/mk/sr, kk/ky/tt/ba) in wild, short, real internet text —
+at whichlang-class CPU speed.
 
 Hashed char n-grams feed a folded fastText-style linear model whose scoring
 runs purely on CPU via safe, runtime-dispatched `fearless_simd` kernels
