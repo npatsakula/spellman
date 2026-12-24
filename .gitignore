@@ -13,3 +13,7 @@ platforms.csv
 # trained-model artifacts: published on Hugging Face — never tracked
 /model/
 /model-*/
+
+# local dataset caches & mixed outputs
+/data-cache/
+/data/

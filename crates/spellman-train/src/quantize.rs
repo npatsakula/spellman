@@ -9,7 +9,7 @@ use rayon::prelude::*;
 use spellman_detector::features::FeatureConfig;
 use spellman_detector::hash::HashId;
 use spellman_detector::model::{ModelMetadata, QuantSpec};
-use spellman_detector::{Lang, NUM_LANGS};
+use spellman_detector::{MODEL_LANGS, NUM_MODEL_LANGS};
 
 use crate::data::Ragged;
 
@@ -168,14 +168,17 @@ fn f16_bits_to_f32(bits: u16) -> f32 {
     f32::from_bits(out_bits)
 }
 
-/// Quantize a row-major `[num_rows, NUM_LANGS]` table into symmetric int8 with
+/// Quantize a row-major `[num_rows, NUM_MODEL_LANGS]` table into symmetric int8 with
 /// one `f32` scale per column. The last row (`num_rows - 1`, padding row `D`)
 /// is forced to zero.
 pub fn quantize_int8_col(p: &[f32], num_rows: usize) -> (Vec<i8>, Vec<f32>) {
-    assert_eq!(p.len(), num_rows * NUM_LANGS);
+    assert_eq!(p.len(), num_rows * NUM_MODEL_LANGS);
     let active_rows = num_rows.saturating_sub(1);
-    let mut max_abs = [0.0f32; NUM_LANGS];
-    for row in p[..active_rows * NUM_LANGS].as_chunks::<NUM_LANGS>().0 {
+    let mut max_abs = [0.0f32; NUM_MODEL_LANGS];
+    for row in p[..active_rows * NUM_MODEL_LANGS]
+        .as_chunks::<NUM_MODEL_LANGS>()
+        .0
+    {
         for (m, &v) in max_abs.iter_mut().zip(row) {
             let a = v.abs();
             if a > *m {
@@ -189,12 +192,16 @@ pub fn quantize_int8_col(p: &[f32], num_rows: usize) -> (Vec<i8>, Vec<f32>) {
         .collect();
     let inv_scales: Vec<f32> = scales.iter().map(|&s| 1.0 / s).collect();
 
-    let mut q = vec![0i8; num_rows * NUM_LANGS];
-    for (dst_row, src_row) in q[..active_rows * NUM_LANGS]
-        .as_chunks_mut::<NUM_LANGS>()
+    let mut q = vec![0i8; num_rows * NUM_MODEL_LANGS];
+    for (dst_row, src_row) in q[..active_rows * NUM_MODEL_LANGS]
+        .as_chunks_mut::<NUM_MODEL_LANGS>()
         .0
         .iter_mut()
-        .zip(p[..active_rows * NUM_LANGS].as_chunks::<NUM_LANGS>().0)
+        .zip(
+            p[..active_rows * NUM_MODEL_LANGS]
+                .as_chunks::<NUM_MODEL_LANGS>()
+                .0,
+        )
     {
         for ((d, &v), &inv) in dst_row.iter_mut().zip(src_row).zip(&inv_scales) {
             let scaled = (v * inv).round_ties_even().clamp(-INT8_MAX, INT8_MAX);
@@ -206,13 +213,13 @@ pub fn quantize_int8_col(p: &[f32], num_rows: usize) -> (Vec<i8>, Vec<f32>) {
 
 /// Reconstruct the `f32` table from quantized int8 values + per-column scales.
 pub fn dequantize_int8_col(q: &[i8], scales: &[f32]) -> Vec<f32> {
-    assert_eq!(scales.len(), NUM_LANGS);
+    assert_eq!(scales.len(), NUM_MODEL_LANGS);
     let mut out = vec![0.0f32; q.len()];
     for (dst_row, src_row) in out
-        .as_chunks_mut::<NUM_LANGS>()
+        .as_chunks_mut::<NUM_MODEL_LANGS>()
         .0
         .iter_mut()
-        .zip(q.as_chunks::<NUM_LANGS>().0)
+        .zip(q.as_chunks::<NUM_MODEL_LANGS>().0)
     {
         for ((d, &qv), &s) in dst_row.iter_mut().zip(src_row).zip(scales) {
             *d = (qv as f32) * s;
@@ -260,10 +267,10 @@ pub fn table_accuracy(p: &[f32], bias: &[f32], data: &Ragged) -> f64 {
         .into_par_iter()
         .map(|i| {
             let tokens = data.row_tokens(i);
-            let mut acc = [0.0f32; NUM_LANGS];
+            let mut acc = [0.0f32; NUM_MODEL_LANGS];
             for &tok in tokens {
                 let bucket = (tok as usize) & bucket_mask;
-                let row = &p[bucket * NUM_LANGS..(bucket + 1) * NUM_LANGS];
+                let row = &p[bucket * NUM_MODEL_LANGS..(bucket + 1) * NUM_MODEL_LANGS];
                 let sign = if (tok >> 31) != 0 { -1.0f32 } else { 1.0f32 };
                 for (a, &v) in acc.iter_mut().zip(row) {
                     *a += sign * v;
@@ -311,13 +318,13 @@ pub fn export_model(
 ) -> Result<(), ExportError> {
     let d = 1usize << cfg.log2_d;
     let num_rows = d + 1;
-    assert_eq!(p_folded.len(), num_rows * NUM_LANGS);
-    assert_eq!(bias.len(), NUM_LANGS);
+    assert_eq!(p_folded.len(), num_rows * NUM_MODEL_LANGS);
+    assert_eq!(bias.len(), NUM_MODEL_LANGS);
 
-    let mut p16 = vec![0.0f32; num_rows * NUM_LANGS];
-    p16[..d * NUM_LANGS]
+    let mut p16 = vec![0.0f32; num_rows * NUM_MODEL_LANGS];
+    p16[..d * NUM_MODEL_LANGS]
         .par_iter_mut()
-        .zip(&p_folded[..d * NUM_LANGS])
+        .zip(&p_folded[..d * NUM_MODEL_LANGS])
         .for_each(|(dst, &src)| *dst = f32_to_f16_round_to_f32(src));
 
     let (stored, scales) = quantize_int8_col(&p16, num_rows);
@@ -349,17 +356,17 @@ pub fn export_model(
 
     let p_view = safetensors::tensor::TensorView::new(
         safetensors::Dtype::I8,
-        vec![num_rows, NUM_LANGS],
+        vec![num_rows, NUM_MODEL_LANGS],
         &stored_bytes,
     )?;
     let scales_view = safetensors::tensor::TensorView::new(
         safetensors::Dtype::F32,
-        vec![NUM_LANGS],
+        vec![NUM_MODEL_LANGS],
         &scales_bytes,
     )?;
     let bias_view = safetensors::tensor::TensorView::new(
         safetensors::Dtype::F32,
-        vec![NUM_LANGS],
+        vec![NUM_MODEL_LANGS],
         &bias_bytes,
     )?;
 
@@ -372,7 +379,7 @@ pub fn export_model(
     let meta = ModelMetadata {
         format: "spellman-model".into(),
         version: 3,
-        languages: Lang::ALL.iter().map(|l| l.code().to_string()).collect(),
+        languages: MODEL_LANGS.iter().map(|l| l.code().to_string()).collect(),
         log2_d: cfg.log2_d,
         hash: cfg.hash_id.id().into(),
         seed: cfg.seed,
@@ -423,17 +430,21 @@ mod tests {
     #[test]
     fn quantize_int8_col_preserves_zero_column_and_padding_row() {
         let num_rows = 4;
-        let mut p = vec![0.0f32; num_rows * NUM_LANGS];
+        let mut p = vec![0.0f32; num_rows * NUM_MODEL_LANGS];
         p[0] = 1.27; // col 0 row 0 -> scale 0.01 -> q = 127
-        p[NUM_LANGS] = -0.635; // col 0 row 1 -> q = -64 (ties even)
+        p[NUM_MODEL_LANGS] = -0.635; // col 0 row 1 -> q = -64 (ties even)
         // Non-zero garbage in padding row must be zeroed.
-        p[(num_rows - 1) * NUM_LANGS + 1] = 99.0;
+        p[(num_rows - 1) * NUM_MODEL_LANGS + 1] = 99.0;
 
         let (q, scales) = quantize_int8_col(&p, num_rows);
         assert!((scales[0] - 0.01).abs() < 1e-6);
         assert_eq!(scales[1], 1.0);
         assert_eq!(q[0], 127);
-        assert_eq!(q[NUM_LANGS], -64);
-        assert!(q[(num_rows - 1) * NUM_LANGS..].iter().all(|&v| v == 0));
+        assert_eq!(q[NUM_MODEL_LANGS], -64);
+        assert!(
+            q[(num_rows - 1) * NUM_MODEL_LANGS..]
+                .iter()
+                .all(|&v| v == 0)
+        );
     }
 }

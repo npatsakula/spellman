@@ -300,8 +300,7 @@ fn run_spellman_single(cli: &Cli, texts: &[String]) -> RunResult {
         .iter()
         .map(|text| {
             det.detect(std::hint::black_box(text))
-                .lang
-                .map(|l| l.code().to_string())
+                .map(|d| d.lang.code().to_string())
         })
         .collect();
     RunResult {
@@ -330,8 +329,7 @@ fn run_spellman_parallel(cli: &Cli, texts: &[String]) -> RunResult {
         .with_min_len(64)
         .map(|text| {
             det.detect(std::hint::black_box(text))
-                .lang
-                .map(|l| l.code().to_string())
+                .map(|d| d.lang.code().to_string())
         })
         .collect();
     RunResult {

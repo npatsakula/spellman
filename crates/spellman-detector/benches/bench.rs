@@ -15,7 +15,7 @@ use spellman_detector::features::{
 use spellman_detector::hash::FeatureHasher;
 use spellman_detector::model::{ColumnInt8, Model, ModelMetadata, QuantSpec};
 use spellman_detector::simd::{TableRow, accumulate_tokens, accumulate_tokens_scalar};
-use spellman_detector::{Detector, Lang, NUM_LANGS};
+use spellman_detector::{Detector, MODEL_LANGS, NUM_MODEL_LANGS};
 
 const RUS_TEXT: &str = "Съешь ещё этих мягких французских булок да выпей же чаю. \
     Съешь ещё этих мягких французских булок да выпей же чаю. \
@@ -137,7 +137,7 @@ fn bench_accumulate(c: &mut Criterion) {
     let mut state = 0xDEAD_BEEF_CAFE_BABEu64;
     let mut table = vec![TableRow::default(); d];
     for row in &mut table {
-        for v in &mut row.0[..NUM_LANGS] {
+        for v in &mut row.0[..NUM_MODEL_LANGS] {
             *v = (xorshift64(&mut state) & 0xff) as i8;
         }
     }
@@ -184,17 +184,17 @@ fn bench_accumulate(c: &mut Criterion) {
 fn synthetic_detector(log2_d: u32) -> Detector {
     let d = 1usize << log2_d;
     let mut state = 0xCAFE_BABE_1234_5678u64;
-    let mut q = vec![0i8; (d + 1) * NUM_LANGS];
-    for v in &mut q[..d * NUM_LANGS] {
+    let mut q = vec![0i8; (d + 1) * NUM_MODEL_LANGS];
+    for v in &mut q[..d * NUM_MODEL_LANGS] {
         *v = (xorshift64(&mut state) & 0xff) as i8;
     }
-    let scales = vec![0.01f32; NUM_LANGS];
-    let bias = vec![0.0f32; NUM_LANGS];
+    let scales = vec![0.01f32; NUM_MODEL_LANGS];
+    let bias = vec![0.0f32; NUM_MODEL_LANGS];
     let model = Model {
         metadata: ModelMetadata {
             format: "spellman-model".into(),
             version: 3,
-            languages: Lang::ALL.iter().map(|l| l.code().to_string()).collect(),
+            languages: MODEL_LANGS.iter().map(|l| l.code().to_string()).collect(),
             log2_d,
             hash: "fmix32".into(),
             seed: 0x9E37_79B9,
@@ -208,6 +208,7 @@ fn synthetic_detector(log2_d: u32) -> Detector {
                 scheme: "column".into(),
             },
         },
+        languages: MODEL_LANGS.to_vec(),
         table: ColumnInt8 { q, scales },
         bias,
         log2_d,

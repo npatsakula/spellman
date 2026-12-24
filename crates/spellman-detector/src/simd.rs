@@ -25,12 +25,14 @@
 use fearless_simd::{
     Bytes, Level, Simd, dispatch, f32x8, i8x32, i16x16, i16x32, i32x8, i32x16, prelude::*,
 };
-use spellman_language::NUM_LANGS;
 
-/// Columns of each aligned table row: `NUM_LANGS` rounded up to 32 (trailing
-/// columns are zero-padded so a 32-byte row never straddles a 64-byte cache
-/// line).
-pub const TABLE_COLS: usize = NUM_LANGS.next_multiple_of(32);
+/// Columns of each aligned table row. Fixed at 32 bytes so every row fits
+/// half a 64-byte cache line and never straddles a cache-line boundary.
+pub const TABLE_COLS: usize = 32;
+const _: () = assert!(
+    crate::route::NUM_MODEL_LANGS <= TABLE_COLS,
+    "trained languages must fit inside one 32-byte SIMD table row"
+);
 
 /// One 32-byte, 32-byte-aligned row of the quantized score table `P`.
 #[repr(C, align(32))]
@@ -551,8 +553,8 @@ fn fast_exp_neg_f32x8<S: Simd>(simd: S, x: f32x8<S>) -> f32x8<S> {
 /// `scale / count + bias`, finds `(best_id, max)`, and computes softmax
 /// confidence `1.0 / Σ exp(logit - max)` using [`fast_exp_neg_f32x8`].
 ///
-/// Callers must pad `scales[NUM_LANGS..TABLE_COLS]` with `0.0` and
-/// `bias[NUM_LANGS..TABLE_COLS]` with `f32::NEG_INFINITY` so padding lanes
+/// Callers must pad `scales[num_cols..TABLE_COLS]` with `0.0` and
+/// `bias[num_cols..TABLE_COLS]` with `f32::NEG_INFINITY` so padding lanes
 /// never win argmax and contribute exactly `0.0` to the softmax sum.
 pub fn readout_softmax(
     level: Level,
@@ -652,6 +654,7 @@ fn readout_softmax_impl<S: Simd>(
 mod tests {
     use super::*;
     use crate::hash::{FeatureHasher, HashId};
+    use crate::route::NUM_MODEL_LANGS;
 
     fn xorshift64(state: &mut u64) -> u64 {
         let mut x = *state;
@@ -666,7 +669,7 @@ mod tests {
     fn accumulate_empty_and_single_tokens() {
         let level = Level::new();
         let mut table = vec![TableRow::default(); 4];
-        for c in 0..NUM_LANGS {
+        for c in 0..NUM_MODEL_LANGS {
             table[0].0[c] = (c as i8) - 15;
             table[1].0[c] = i8::MIN;
             table[2].0[c] = i8::MAX;
@@ -690,10 +693,10 @@ mod tests {
     fn accumulate_extremes_and_chunk_boundaries() {
         let level = Level::new();
         let mut table = vec![TableRow::default(); 4];
-        table[0].0[..NUM_LANGS].fill(i8::MIN);
-        table[1].0[..NUM_LANGS].fill(i8::MAX);
-        table[2].0[..NUM_LANGS].fill(-1);
-        table[3].0[..NUM_LANGS].fill(0);
+        table[0].0[..NUM_MODEL_LANGS].fill(i8::MIN);
+        table[1].0[..NUM_MODEL_LANGS].fill(i8::MAX);
+        table[2].0[..NUM_MODEL_LANGS].fill(-1);
+        table[3].0[..NUM_MODEL_LANGS].fill(0);
 
         for len in [
             1, 2, 3, 4, 5, 254, 255, 256, 503, 504, 505, 507, 508, 509, 510, 511, 512, 1000, 1024,
@@ -730,7 +733,7 @@ mod tests {
         let mut rng = 0xDEAD_BEEF_CAFE_BABEu64;
         let mut table = vec![TableRow::default(); d];
         for row in &mut table {
-            for v in &mut row.0[..NUM_LANGS] {
+            for v in &mut row.0[..NUM_MODEL_LANGS] {
                 *v = (xorshift64(&mut rng) & 0xff) as i8;
             }
         }
@@ -810,49 +813,54 @@ mod tests {
 
     #[test]
     fn readout_softmax_argmax_and_ties() {
+        assert_eq!(std::mem::size_of::<TableRow>(), 32);
         let level = Level::new();
-        let mut scales = [0.0f32; TABLE_COLS];
-        scales[..NUM_LANGS].fill(1.0);
-        let mut base_bias = [f32::NEG_INFINITY; TABLE_COLS];
-        base_bias[..NUM_LANGS].fill(0.0);
 
-        // Winning at every valid column 0..NUM_LANGS (padding lanes 30..31 never win).
-        for win in 0..NUM_LANGS {
-            let mut acc = [0i32; TABLE_COLS];
-            acc[win] = 5;
-            acc[NUM_LANGS] = 1000;
-            acc[NUM_LANGS + 1] = 1000;
-            let (best, conf) = readout_softmax(level, &acc, 1, &scales, &base_bias);
-            assert_eq!(best, win, "winner mismatch at col {win}");
-            let expected = 1.0 / (1.0 + (NUM_LANGS - 1) as f32 * (-5.0f32).exp());
-            assert!(
-                (conf - expected).abs() < 1e-6,
-                "conf mismatch at col {win}: {conf} vs {expected}"
-            );
+        for num_cols in [30usize, TABLE_COLS] {
+            let mut scales = [0.0f32; TABLE_COLS];
+            scales[..num_cols].fill(1.0);
+            let mut base_bias = [f32::NEG_INFINITY; TABLE_COLS];
+            base_bias[..num_cols].fill(0.0);
+
+            // Winning at every valid column `0..num_cols` (any `-inf` padding lanes never win).
+            for win in 0..num_cols {
+                let mut acc = [0i32; TABLE_COLS];
+                acc[win] = 5;
+                for lane in &mut acc[num_cols..] {
+                    *lane = 1000;
+                }
+                let (best, conf) = readout_softmax(level, &acc, 1, &scales, &base_bias);
+                assert_eq!(best, win, "winner mismatch num_cols={num_cols} col={win}");
+                let expected = 1.0 / (1.0 + (num_cols - 1) as f32 * (-5.0f32).exp());
+                assert!(
+                    (conf - expected).abs() < 1e-6,
+                    "conf mismatch num_cols={num_cols} col={win}: {conf} vs {expected}"
+                );
+            }
+
+            // Exact ties across all active columns: highest active index wins.
+            let zeros = [0i32; TABLE_COLS];
+            let (best, conf) = readout_softmax(level, &zeros, 10, &scales, &base_bias);
+            assert_eq!(best, num_cols - 1);
+            assert!((conf - 1.0 / num_cols as f32).abs() < 1e-6);
+
+            // Partial tie between columns 3 and 19.
+            let mut tie = [0i32; TABLE_COLS];
+            tie[3] = 7;
+            tie[19] = 7;
+            let (best, conf) = readout_softmax(level, &tie, 1, &scales, &base_bias);
+            assert_eq!(best, 19);
+            let expected = 1.0 / (2.0 + (num_cols - 2) as f32 * (-7.0f32).exp());
+            assert!((conf - expected).abs() < 1e-6);
+
+            // All negative logits (e.g. around -50.0) with winner at column 4.
+            let mut neg_acc = [-50i32; TABLE_COLS];
+            neg_acc[4] = -48;
+            let (best, conf) = readout_softmax(level, &neg_acc, 1, &scales, &base_bias);
+            assert_eq!(best, 4);
+            let expected = 1.0 / (1.0 + (num_cols - 1) as f32 * (-2.0f32).exp());
+            assert!((conf - expected).abs() < 1e-6);
         }
-
-        // Exact ties across all 30 valid columns: highest index (29) wins, conf = 1/30.
-        let zeros = [0i32; TABLE_COLS];
-        let (best, conf) = readout_softmax(level, &zeros, 10, &scales, &base_bias);
-        assert_eq!(best, NUM_LANGS - 1);
-        assert!((conf - 1.0 / NUM_LANGS as f32).abs() < 1e-6);
-
-        // Partial tie between columns 3 and 19.
-        let mut tie = [0i32; TABLE_COLS];
-        tie[3] = 7;
-        tie[19] = 7;
-        let (best, conf) = readout_softmax(level, &tie, 1, &scales, &base_bias);
-        assert_eq!(best, 19);
-        let expected = 1.0 / (2.0 + (NUM_LANGS - 2) as f32 * (-7.0f32).exp());
-        assert!((conf - expected).abs() < 1e-6);
-
-        // All negative logits (e.g. around -50.0) with winner at column 4.
-        let mut neg_acc = [-50i32; TABLE_COLS];
-        neg_acc[4] = -48;
-        let (best, conf) = readout_softmax(level, &neg_acc, 1, &scales, &base_bias);
-        assert_eq!(best, 4);
-        let expected = 1.0 / (1.0 + (NUM_LANGS - 1) as f32 * (-2.0f32).exp());
-        assert!((conf - expected).abs() < 1e-6);
     }
 
     #[test]
@@ -864,7 +872,7 @@ mod tests {
         let mut rng = 0xABCD_EF01_2345_6789u64;
         let mut table = vec![TableRow::default(); d];
         for row in &mut table {
-            for v in &mut row.0[..NUM_LANGS] {
+            for v in &mut row.0[..NUM_MODEL_LANGS] {
                 *v = (xorshift64(&mut rng) & 0xff) as i8;
             }
         }

@@ -78,7 +78,7 @@ Defaults match the shipped v16 recipe:
 ## Training & export pipeline
 
 1. **Model**: zero-initialized embedding table `E [D, dim]` (so untrained
-   buckets fold to exactly zero), signed mean-pool, linear head `W [30, dim] + b [30]`,
+   buckets fold to exactly zero), signed mean-pool, linear head `W [32, dim] + b [32]`,
    softmax cross-entropy.
 2. **Parallel SIMD optimizer**: `fearless_simd` `f32x8` kernels with lock-free
    bucket-sharded stripes (`<= 32` disjoint stripes). Default mode uses exact
@@ -90,6 +90,36 @@ Defaults match the shipped v16 recipe:
    quantizes symmetrically per column to `int8` with `f32` `scales` and `bias`,
    verifies validation drop `<= --quant-max-drop`, and writes `model.json` +
    `model.safetensors`.
+
+## Dataset prep (`crates/spellman-data`)
+
+Fetching, script/orthographic filtering, Kazakh Cyrillic→Latin multi-orthography
+transliteration, `algo=6` diverse selection, twin-aware hygiene, eval holdout
+exclusion, wild/short augmentation, and script-balanced Parquet mixing all run
+in pure Rust via [`crates/spellman-data`](../crates/spellman-data) (no Python
+or Polars — reuses the workspace's `arrow`/`parquet`/`ureq`/`rayon` stack with
+HTTP `Range` streaming for remote Hugging Face Parquet shards).
+
+```bash
+# Validate schema, languages, scripts, and commercial-clean licenses
+cargo run --release -p spellman-data -- validate recipes/v17.json
+
+# Fetch & cache shards, optionally judge/clean, then mix into data/{train,val,test}-*.parquet
+cargo run --release -p spellman-data -- fetch recipes/v17.json --cache data-cache
+cargo run --release -p spellman-data -- clean recipes/v17.json --cache data-cache --model model
+cargo run --release -p spellman-data -- mix   recipes/v17.json --cache data-cache --out data/v17
+
+# Train the 32-column v17 model (symmetric short-augment Exp D config)
+cargo run --release -p spellman-train -- \
+  --data data/v17 \
+  --per-lang-cap 0 \
+  --epochs 10 \
+  --lexical-dropout 0.2 \
+  --out model-v17
+```
+
+See [v17-datasets.md](v17-datasets.md) for the audited dataset inventory,
+rejected non-commercial traps, and per-script hygiene rules.
 
 ## Evaluating an exported model
 

@@ -6,7 +6,7 @@ use std::time::Instant;
 
 use fearless_simd::Level;
 use rayon::prelude::*;
-use spellman_detector::NUM_LANGS;
+use spellman_detector::NUM_MODEL_LANGS;
 use spellman_detector::features::{FeatureConfig, LEXICAL_FLAG};
 use spellman_detector::hash::FeatureHasher;
 
@@ -120,8 +120,8 @@ impl StepScratch {
             stripe_entries: (0..stripes)
                 .map(|_| Vec::with_capacity(entry_cap))
                 .collect(),
-            d_w: vec![0.0f32; NUM_LANGS * dim],
-            d_b: vec![0.0f32; NUM_LANGS],
+            d_w: vec![0.0f32; NUM_MODEL_LANGS * dim],
+            d_b: vec![0.0f32; NUM_MODEL_LANGS],
         }
     }
 }
@@ -151,10 +151,10 @@ impl SpellmanTrainer {
 
         let mut rng = Rng::seed_from_u64(cfg.train_seed);
         let bound = 1.0 / (cfg.dim as f32).sqrt();
-        let w: Vec<f32> = (0..NUM_LANGS * cfg.dim)
+        let w: Vec<f32> = (0..NUM_MODEL_LANGS * cfg.dim)
             .map(|_| rng.uniform_f32(-bound, bound))
             .collect();
-        let b: Vec<f32> = (0..NUM_LANGS)
+        let b: Vec<f32> = (0..NUM_MODEL_LANGS)
             .map(|_| rng.uniform_f32(-bound, bound))
             .collect();
 
@@ -169,11 +169,11 @@ impl SpellmanTrainer {
             emb_v: vec![0.0; d * cfg.dim],
             emb_last: vec![0; d],
             w,
-            w_m: vec![0.0; NUM_LANGS * cfg.dim],
-            w_v: vec![0.0; NUM_LANGS * cfg.dim],
+            w_m: vec![0.0; NUM_MODEL_LANGS * cfg.dim],
+            w_v: vec![0.0; NUM_MODEL_LANGS * cfg.dim],
             b,
-            b_m: vec![0.0; NUM_LANGS],
-            b_v: vec![0.0; NUM_LANGS],
+            b_m: vec![0.0; NUM_MODEL_LANGS],
+            b_v: vec![0.0; NUM_MODEL_LANGS],
             step: 0,
             level: Level::new(),
             d,
@@ -302,7 +302,7 @@ impl SpellmanTrainer {
 
         // 1. Parallel forward + head backward in deterministic chunks.
         // Each chunk reuses a single L1-resident `pooled` buffer.
-        let partials: Vec<(f64, Vec<f32>, [f32; NUM_LANGS])> = batch_sel
+        let partials: Vec<(f64, Vec<f32>, [f32; NUM_MODEL_LANGS])> = batch_sel
             .par_chunks(FWD_CHUNK)
             .zip(d_pooled_buf.par_chunks_mut(FWD_CHUNK * dim))
             .enumerate()
@@ -310,8 +310,8 @@ impl SpellmanTrainer {
                 let base = chunk_idx * FWD_CHUNK;
                 let mut pooled = vec![0.0f32; dim];
                 let mut local_loss = 0.0f64;
-                let mut local_dw = vec![0.0f32; NUM_LANGS * dim];
-                let mut local_db = [0.0f32; NUM_LANGS];
+                let mut local_dw = vec![0.0f32; NUM_MODEL_LANGS * dim];
+                let mut local_db = [0.0f32; NUM_MODEL_LANGS];
                 let mut grads = HeadGrads {
                     d_w: &mut local_dw,
                     d_b: &mut local_db,
@@ -510,7 +510,7 @@ impl SpellmanTrainer {
         (correct as f64 / data.len() as f64, confs)
     }
 
-    /// Algebraic fold `P = E · W^T` (`[D + 1, NUM_LANGS]`, padding row zero).
+    /// Algebraic fold `P = E · W^T` (`[D + 1, NUM_MODEL_LANGS]`, padding row zero).
     pub fn fold(&self) -> Vec<f32> {
         debug_assert_eq!(self.emb.len(), self.d * self.cfg.dim);
         fold_matmul_par(self.level, &self.emb, &self.w, self.cfg.dim)
@@ -617,9 +617,9 @@ mod tests {
                     *v /= count as f64;
                 }
             }
-            let mut logits = [0.0f64; NUM_LANGS];
+            let mut logits = [0.0f64; NUM_MODEL_LANGS];
             let mut max = f64::NEG_INFINITY;
-            for c in 0..NUM_LANGS {
+            for c in 0..NUM_MODEL_LANGS {
                 let mut v = b[c] as f64;
                 for d in 0..dim {
                     v += w[c * dim + d] as f64 * pooled[d];
@@ -646,10 +646,12 @@ mod tests {
         let emb: Vec<f32> = (0..(1 << log2_d) * dim)
             .map(|_| rng.uniform_f32(-0.5, 0.5))
             .collect();
-        let w: Vec<f32> = (0..NUM_LANGS * dim)
+        let w: Vec<f32> = (0..NUM_MODEL_LANGS * dim)
             .map(|_| rng.uniform_f32(-0.5, 0.5))
             .collect();
-        let b: Vec<f32> = (0..NUM_LANGS).map(|_| rng.uniform_f32(-0.5, 0.5)).collect();
+        let b: Vec<f32> = (0..NUM_MODEL_LANGS)
+            .map(|_| rng.uniform_f32(-0.5, 0.5))
+            .collect();
 
         let mut d_emb = vec![0.0f32; emb.len()];
         let mut d_w = vec![0.0f32; w.len()];

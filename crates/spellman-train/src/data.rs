@@ -16,7 +16,7 @@ use rayon::prelude::*;
 use serde::Deserialize;
 use spellman_detector::features::{FeatureConfig, push_packed_tokens_capped, token_keys};
 use spellman_detector::hash::FeatureHasher;
-use spellman_detector::{Lang, NUM_LANGS};
+use spellman_detector::{Lang, MODEL_LANGS, NUM_MODEL_LANGS};
 
 use crate::rng::Rng;
 
@@ -316,14 +316,17 @@ pub fn discover_split_files(data_dir: &Path, split: &str) -> Result<Vec<PathBuf>
     })
 }
 
-/// Parse a language code into its model column index `0..NUM_LANGS`.
+/// Parse an ISO 639-3 code (`"kaz"`, `"aze"`) or NLLB code (`"kaz_Latn"`,
+/// `"azj_Latn"`) into its model column index `0..NUM_MODEL_LANGS`.
+/// Direct-script languages have no trained column and return `None`.
 #[inline]
 pub fn lang_to_idx(code: &str) -> Option<u8> {
-    code.trim()
+    let trimmed = code.trim();
+    let lang = trimmed
         .parse::<Lang>()
         .ok()
-        .and_then(|lang| Lang::ALL.iter().position(|&l| l == lang))
-        .map(|i| i as u8)
+        .or_else(|| Lang::from_nllb(trimmed).map(|(lang, _)| lang))?;
+    MODEL_LANGS.iter().position(|&l| l == lang).map(|i| i as u8)
 }
 
 #[derive(Deserialize)]
@@ -722,9 +725,9 @@ fn load_split_balanced(files: &[PathBuf], opts: &LoadOptions<'_>) -> Result<Ragg
         eprintln!("warning: skipping {skipped} rows with unknown/null language codes");
     }
 
-    let mut by_lang: Vec<Vec<usize>> = vec![Vec::new(); NUM_LANGS];
+    let mut by_lang: Vec<Vec<usize>> = vec![Vec::new(); NUM_MODEL_LANGS];
     for (i, &lbl) in labels.iter().enumerate() {
-        if (lbl as usize) < NUM_LANGS {
+        if (lbl as usize) < NUM_MODEL_LANGS {
             by_lang[lbl as usize].push(i);
         }
     }
@@ -770,9 +773,9 @@ pub fn load_train_with_val_split(
         eprintln!("warning: skipping {skipped} rows with unknown/null language codes");
     }
 
-    let mut by_lang: Vec<Vec<usize>> = vec![Vec::new(); NUM_LANGS];
+    let mut by_lang: Vec<Vec<usize>> = vec![Vec::new(); NUM_MODEL_LANGS];
     for (i, &lbl) in labels.iter().enumerate() {
-        if (lbl as usize) < NUM_LANGS {
+        if (lbl as usize) < NUM_MODEL_LANGS {
             by_lang[lbl as usize].push(i);
         }
     }
@@ -993,7 +996,7 @@ mod tests {
         let ragged = load_split(&files, &opts).unwrap();
         assert_eq!(ragged.len(), 6); // 2 rus (override) + 3 eng + 1 ukr
 
-        let mut counts = [0usize; NUM_LANGS];
+        let mut counts = [0usize; NUM_MODEL_LANGS];
         for &y in &ragged.y {
             counts[y as usize] += 1;
         }

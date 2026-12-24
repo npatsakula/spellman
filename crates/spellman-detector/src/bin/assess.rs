@@ -18,7 +18,7 @@ use std::collections::HashMap;
 use std::fs;
 use std::path::PathBuf;
 
-use spellman_detector::{Detection, Detector, Lang};
+use spellman_detector::{Detection, Detector, Lang, Script};
 
 struct Args {
     model: PathBuf,
@@ -111,21 +111,30 @@ fn word_tokens(text: &str) -> Vec<&str> {
         .collect()
 }
 
+fn tag_label(lang: Lang, script: Script) -> String {
+    lang.nllb_for(script)
+        .map(str::to_owned)
+        .unwrap_or_else(|| format!("{}_{}", lang.code(), script.code()))
+}
+
 /// Consecutive n-word fragments joined by a single space, labeled with the
-/// source text's gold language.
-fn fragments(rows: &[(Lang, String)], n: usize) -> Vec<(Lang, String)> {
+/// source text's gold language (and optional gold script).
+fn fragments(
+    rows: &[(Lang, Option<Script>, String)],
+    n: usize,
+) -> Vec<(Lang, Option<Script>, String)> {
     let mut out = Vec::new();
-    for (gold, text) in rows {
+    for (gold, gold_script, text) in rows {
         let tokens = word_tokens(text);
         for window in tokens.windows(n) {
-            out.push((*gold, window.join(" ")));
+            out.push((*gold, *gold_script, window.join(" ")));
         }
     }
     out
 }
 
 /// Score `texts` across available CPU cores using `std::thread::scope`.
-fn detect_parallel(detector: &Detector, texts: &[&str]) -> Vec<Detection> {
+fn detect_parallel(detector: &Detector, texts: &[&str]) -> Vec<Option<Detection>> {
     let n = texts.len();
     if n < 64 {
         return detector.detect_batch(texts);
@@ -152,11 +161,14 @@ fn detect_parallel(detector: &Detector, texts: &[&str]) -> Vec<Detection> {
 }
 
 /// Batch-detect `items` and tally per-gold-language accuracy.
-fn tally_fragments(detector: &Detector, items: &[(Lang, String)]) -> Tally {
+fn tally_fragments(detector: &Detector, items: &[(Lang, Option<Script>, String)]) -> Tally {
     let mut tally = Tally::default();
-    let texts: Vec<&str> = items.iter().map(|(_, t)| t.as_str()).collect();
-    for ((gold, _), det) in items.iter().zip(detect_parallel(detector, &texts)) {
-        tally.record(*gold, det.lang == Some(*gold));
+    let texts: Vec<&str> = items.iter().map(|(_, _, t)| t.as_str()).collect();
+    for ((gold, gold_script, _), det) in items.iter().zip(detect_parallel(detector, &texts)) {
+        tally.record(
+            *gold,
+            det.is_some_and(|d| d.lang == *gold && gold_script.is_none_or(|gs| d.script == gs)),
+        );
     }
     tally
 }
@@ -165,16 +177,22 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let args = parse_args()?;
     let detector = Detector::load(&args.model)?;
 
-    let mut rows: Vec<(Lang, String)> = Vec::new();
+    let mut rows: Vec<(Lang, Option<Script>, String)> = Vec::new();
+    let mut has_script_tags = false;
     for path in &args.eval_files {
         let content = fs::read_to_string(path)?;
         for line in content.lines() {
             let Some((code, text)) = line.split_once('\t') else {
                 continue;
             };
-            match code.trim().parse::<Lang>() {
-                Ok(gold) => rows.push((gold, text.to_string())),
-                Err(_) => eprintln!("skipping unknown language code: {code}"),
+            let code = code.trim();
+            if let Some((gold, script)) = Lang::from_nllb(code) {
+                has_script_tags = true;
+                rows.push((gold, Some(script), text.to_string()));
+            } else if let Ok(gold) = code.parse::<Lang>() {
+                rows.push((gold, None, text.to_string()));
+            } else {
+                eprintln!("skipping unknown language code: {code}");
             }
         }
     }
@@ -185,23 +203,40 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     // ---- Text level: confusion, length buckets, per-language P/R/F1 ----
     let mut confusion = Confusion::default();
+    let mut script_tally: HashMap<(Lang, Script), (usize, usize)> = HashMap::new();
+    let mut script_confusions: HashMap<(String, String), usize> = HashMap::new();
     let mut length_buckets: [(usize, usize); 3] = [(0, 0); 3]; // (correct, total) per bucket
     let mut n_unknown = 0usize;
     // gold -> capped list of (pred, conf, uncertain, text)
     let mut errors: HashMap<Lang, Vec<(Lang, f32, bool, String)>> = HashMap::new();
-    let texts: Vec<&str> = rows.iter().map(|(_, t)| t.as_str()).collect();
-    for ((gold, text), det) in rows.iter().zip(detect_parallel(&detector, &texts)) {
+    let texts: Vec<&str> = rows.iter().map(|(_, _, t)| t.as_str()).collect();
+    for ((gold, gold_script, text), det) in rows.iter().zip(detect_parallel(&detector, &texts)) {
+        let is_correct =
+            det.is_some_and(|d| d.lang == *gold && gold_script.is_none_or(|gs| d.script == gs));
         let bucket = match text.chars().count() {
             0..=20 => 0,
             21..=100 => 1,
             _ => 2,
         };
-        length_buckets[bucket].0 += usize::from(det.lang == Some(*gold));
+        length_buckets[bucket].0 += usize::from(is_correct);
         length_buckets[bucket].1 += 1;
-        match det.lang {
-            Some(pred) => {
+        if let Some(gs) = *gold_script {
+            let e = script_tally.entry((*gold, gs)).or_default();
+            e.0 += usize::from(is_correct);
+            e.1 += 1;
+        }
+        match det {
+            Some(det) => {
+                let pred = det.lang;
                 *confusion.counts.entry((*gold, pred)).or_default() += 1;
-                if pred != *gold {
+                if let Some(gs) = *gold_script
+                    && !is_correct
+                {
+                    *script_confusions
+                        .entry((tag_label(*gold, gs), tag_label(pred, det.script)))
+                        .or_default() += 1;
+                }
+                if !is_correct {
                     let errs = errors.entry(*gold).or_default();
                     if errs.len() < args.dump_per_lang {
                         errs.push((pred, det.confidence, det.is_uncertain, text.clone()));
@@ -337,6 +372,34 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     pairs.sort_by_key(|(_, c)| std::cmp::Reverse(*c));
     for ((gold, pred), count) in pairs.iter().take(12) {
         println!("  {gold} -> {pred}: {count}");
+    }
+
+    if has_script_tags {
+        println!();
+        println!("per-(lang, script) accuracy (requires exact lang + script match):");
+        let mut sc_rows: Vec<(String, usize, usize)> = script_tally
+            .iter()
+            .map(|(&(l, s), &(c, t))| (tag_label(l, s), c, t))
+            .collect();
+        sc_rows.sort_by(|a, b| a.0.cmp(&b.0));
+        for (tag, c, t) in sc_rows {
+            let acc = if t == 0 {
+                f64::NAN
+            } else {
+                c as f64 / t as f64 * 100.0
+            };
+            println!("  {tag:<10}  {c:>5}/{t:<5}  ({acc:>6.2}%)");
+        }
+        if !script_confusions.is_empty() {
+            println!();
+            println!("top script-qualified confusions (gold -> predicted):");
+            let mut spairs: Vec<((String, String), usize)> =
+                script_confusions.into_iter().collect();
+            spairs.sort_by_key(|(_, c)| std::cmp::Reverse(*c));
+            for ((g, p), count) in spairs.iter().take(15) {
+                println!("  {g} -> {p}: {count}");
+            }
+        }
     }
 
     if let Some(dir) = &args.dump_errors {

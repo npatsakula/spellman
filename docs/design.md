@@ -6,10 +6,12 @@ covers the data pipeline that produces the shipped model.
 
 ## Scope and goals
 
-30 classes: the G10 world languages plus ~20 Cyrillic-script languages
-(exact inventory: `crates/spellman-language/src/lib.rs`, one macro row per
-language). The design target is the regime where general-purpose detectors
-fail:
+42 languages: 21 Cyrillic-script and 11 Latin-script languages occupying
+the exact 32-byte folded SIMD row (`MODEL_LANGS`), plus 10 direct-script
+languages resolved by the script router with zero model columns
+(exact inventory: `crates/spellman-language/src/lib.rs`, one macro row
+per language). The design target is the regime where general-purpose
+detectors fail:
 
 - **Closely-related Cyrillic pairs** — ru/be/uk, bg/mk/sr, kk/ky/tt/ba,
   udm/mhr/kpv: languages sharing most of their lexicon core, separated by
@@ -37,17 +39,30 @@ Routing happens before any model runs (`crates/spellman-detector/src/route.rs`):
 
 - kana anywhere → **jpn** (Japanese mixes kanji with kana; kana is the
   unique marker even when kanji dominates the letter count);
-- otherwise the majority script among Latin/Cyrillic/Han wins, with
-  mixed-script ties resolved toward the rarer script (Han > Cyrillic >
-  Latin — a split document usually carries the rarer script's unique words);
-  Han → **cmn**; Latin/Cyrillic → the corresponding script-group columns;
-- Devanagari → **hin**, Arabic → **ara** (single-language scripts);
-- no supported-script letters → no language (`und` in the CLI).
+- otherwise, when only Latin/Cyrillic characters appear (fast path), the
+  majority wins (ties go to Cyrillic); when any direct-script character
+  appears, majority count across all non-Kana scripts decides (ties favor
+  rarer scripts in declaration order: Han < Devanagari < Arabic < Armenian <
+  Georgian < Hangul < Greek < Hebrew < Thai);
+- no supported-script letters → `None` (`und` in the CLI).
 
-Script-unique languages never reach a model, and their columns are never
-the argmax target of a trained column. Model columns are contiguous per
-group (Cyrillic 0..21, Latin 21..26), so the scoring loop touches only its
-group's slice of the folded table.
+Script-unique languages never reach a model and do not occupy columns in
+new 32-column models (`MODEL_LANGS`: Cyrillic 0..21, Latin 21..32). The
+loader accepts any `1..=32` unique `Lang` codes from `model.json`, so both
+legacy 30-column v3 models and new 32-column models load with zero SIMD
+overhead inside the fixed 32-byte `TableRow`.
+
+`Detector::detect` returns `Option<Detection>` (`None` when no
+supported-script letters are present), where both `Detection::lang: Lang`
+and `Detection::script: Script` are non-optional — no dual `Option`s or
+impossible `(Some, None)` states. `Lang` lists all supported writing
+systems via `Lang::scripts()` (primary first, e.g. `&[Cyrillic, Latin]`
+for Serbian, Kazakh, and Uzbek) with parallel NLLB-200 / FLORES-style
+codes via `nllb_codes()` / `nllb_for(script)` / `Lang::from_nllb`.
+`Script` exposes ISO 15924 four-letter codes (`code()` / `iso_15924()`,
+`Display`, `FromStr`, with `Script::Kana` mapping to `"Jpan"`), and
+`Detection` provides `nllb()`, `Display` (formatted as the NLLB code),
+and `bcp47()` (e.g. `"ru-Cyrl"`, `"kk-Latn"`, `"sah-Cyrl"`).
 
 ## Feature pipeline
 

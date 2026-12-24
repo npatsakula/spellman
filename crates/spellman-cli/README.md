@@ -2,8 +2,8 @@
 
 `spellman` — the command-line interface of the
 [spellman](https://github.com/npatsakula/spellman) Cyrillic-optimized
-language detector: `detect` (stdin → ISO 639-3), `eval` (accuracy +
-throughput), `bench` (probes + timings).
+language detector (42 languages): `detect` (stdin → ISO 639-3), `eval`
+(accuracy + throughput), `bench` (probes + timings).
 
 ```bash
 echo "Съешь ещё этих мягких французских булок" | spellman detect

@@ -1547,6 +1547,26 @@ dependencies = [
 ]
 
 [[package]]
+name = "spellman-data"
+version = "0.2.0"
+dependencies = [
+ "arrow-array",
+ "arrow-schema",
+ "bytes",
+ "clap",
+ "crc32fast",
+ "flate2",
+ "parquet",
+ "rayon",
+ "serde",
+ "serde_json",
+ "spellman-detector",
+ "tempfile",
+ "ureq",
+ "zstd",
+]
+
+[[package]]
 name = "spellman-detector"
 version = "0.2.0"
 dependencies = [
