@@ -143,11 +143,15 @@ residual confusions are the genuinely hard ones (rus F1 0.85 on the
 short-wild-heavy slice, fra 0.94, spa 0.95, ukr 0.96, por/bul 0.97,
 eng/mkd 0.98; rus-attraction on short low-resource texts).
 
-## Throughput
+## Throughput (historical svod JIT baseline)
+
+The throughput tables below were measured on the previous svod JIT runtime
+(kept for historical comparison against the new pure-Rust `fearless_simd` CPU
+engine).
 
 On the Apple M4 Max (int8 with per-column scales, the runtime's only
 store — see the design doc): `lid-bench` against
-`train/tatoeba_eval.tsv` and the 368,507-row v12-era held-out mix
+`eval/tatoeba_eval.tsv` and the 368,507-row v12-era held-out mix
 (`model/eval_test.tsv`), BEAM=16, timed threads on performance cores;
 ranges over two runs. The one-thread and replica rows run with
 `SVOD_THREADS=1` (BEAM tunes those plans for one thread), the

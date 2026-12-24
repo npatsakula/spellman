@@ -6,28 +6,37 @@ detectors on closely-related Cyrillic pairs (ru/be/uk, bg/mk/sr, kk/ky/tt/ba)
 in wild, short, real internet text — at whichlang-class CPU speed.
 
 Hashed char n-grams feed a folded fastText-style linear model whose scoring
-is expressed as a svod JIT plan (pure table lookups after the algebraic
-fold `P = E·W` — no embedding gathers, no matmul).
+runs purely on CPU via safe, runtime-dispatched `fearless_simd` kernels
+(pure table lookups after the algebraic fold `P = E·W` — no embedding
+gathers, no matmul, no JIT compiler or runtime C toolchain).
 
 ```rust
-use spellman_detector::{BulkDetector, SingleDetector};
+use spellman_detector::Detector;
 
-// One document at a time — B=1 is baked into the plan (static kernels).
-let mut single = SingleDetector::from_hub(1024)?;
-let d = single.detect("Съешь ещё этих мягких французских булок")?;
+// Immutable, Send + Sync — share one instance across threads.
+let detector = Detector::from_hub()?;
 
-// Bulk batches — constant K, fixed batch, rayon featurization written
-// zero-copy straight into the plan's input buffer.
-let mut bulk = BulkDetector::from_hub(1024, 4096)?;
-let results = bulk.detect_batch(&["Привет", "Hello"])?;
+// One document of any length.
+let d = detector.detect("Съешь ещё этих мягких французских булок");
+
+// Sequential batch (`&Detector` is `Send + Sync` — share it across threads
+// or `rayon::par_iter` for parallel scoring with zero penalty).
+let seq = detector.detect_batch(&["Привет", "Hello"]);
 ```
 
 The language inventory is re-exported — always use `spellman_detector::Lang`
 rather than a separate `spellman-language` dependency.
 
-Full design, benchmarks and the training pipeline: the
+### Optional features
+
+The `hub` feature (Hugging Face Hub downloads via `hf-hub`/`ureq`) is enabled
+by default. For a minimal, zero-network build, disable defaults:
+
+```toml
+spellman-detector = { version = "0.2", default-features = false }
+```
+
+Full design and benchmarks: the
 [spellman repository](https://github.com/npatsakula/spellman).
 
-Add it with `cargo add spellman-detector`. Inference runs through the
-[svod](https://github.com/npatsakula/svod) JIT, whose default C backend
-needs `clang` on `PATH` at run time.
+Add it with `cargo add spellman-detector`.

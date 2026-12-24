@@ -63,10 +63,17 @@ pub enum Route {
 
 /// Letters per supported script, accumulated one character at a time —
 /// by [`route`] over a whole text, or by featurization during its own
-/// character walk (`features::push_signed_indices_routed`), which then
-/// needs no second pass over the text.
+/// character walk (`features::push_packed_tokens_routed` / `with_fused_1_5`),
+/// which then needs no second pass over the text.
 #[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
-pub struct ScriptCounts([usize; 6]);
+pub struct ScriptCounts {
+    pub(crate) latin: usize,
+    pub(crate) cyrillic: usize,
+    pub(crate) devanagari: usize,
+    pub(crate) arabic: usize,
+    pub(crate) kana: usize,
+    pub(crate) han: usize,
+}
 
 impl ScriptCounts {
     /// Count one character (no-op for characters outside every supported
@@ -74,14 +81,14 @@ impl ScriptCounts {
     #[inline(always)]
     pub fn add(&mut self, c: char) {
         if let Some(script) = spellman_language::char_script(c) {
-            self.0[match script {
-                Script::Latin => 0,
-                Script::Cyrillic => 1,
-                Script::Devanagari => 2,
-                Script::Arabic => 3,
-                Script::Kana => 4,
-                Script::Han => 5,
-            }] += 1;
+            match script {
+                Script::Latin => self.latin += 1,
+                Script::Cyrillic => self.cyrillic += 1,
+                Script::Devanagari => self.devanagari += 1,
+                Script::Arabic => self.arabic += 1,
+                Script::Kana => self.kana += 1,
+                Script::Han => self.han += 1,
+            }
         }
     }
 
@@ -92,15 +99,13 @@ impl ScriptCounts {
     /// split between scripts more often carries the rarer script's unique
     /// words.
     pub fn route(&self) -> Route {
-        let [latin, cyrillic, devanagari, arabic, kana, han] = self.0;
-
-        if kana > 0 {
+        if self.kana > 0 {
             return Route::Direct(Lang::Jpn);
         }
         let candidates = [
-            (Script::Latin, latin),
-            (Script::Cyrillic, cyrillic),
-            (Script::Han, han),
+            (Script::Latin, self.latin),
+            (Script::Cyrillic, self.cyrillic),
+            (Script::Han, self.han),
         ];
         if let Some((best, _)) = candidates
             .iter()
@@ -115,10 +120,10 @@ impl ScriptCounts {
                 _ => unreachable!("only Latin/Cyrillic/Han are candidates"),
             };
         }
-        if devanagari > 0 {
+        if self.devanagari > 0 {
             return Route::Direct(Lang::Hin);
         }
-        if arabic > 0 {
+        if self.arabic > 0 {
             return Route::Direct(Lang::Ara);
         }
         Route::Unknown

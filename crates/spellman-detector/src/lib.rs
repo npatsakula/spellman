@@ -18,22 +18,22 @@
 //! - script routing (see [`route`]): unique-script languages (jpn/cmn/hin/ara)
 //!   never touch a model; Latin and Cyrillic text goes to the merged
 //!   30-class table;
-//! - all inference runs through compiled svod execution plans:
-//!   [`jit::SingleDetector`] (B=1 baked into the plan — fully static
-//!   kernels) and [`jit::BulkDetector`] (constant K, fixed batch,
-//!   zero-copy featurization straight into the plan's input buffer).
-//!   The table is int8 with per-column scales; the graph gathers and sums
-//!   it exactly in i32, and the scales apply once per document at host
-//!   read-out.
+//! - all inference runs on CPU through safe, runtime-dispatched
+//!   `fearless_simd` kernels over the un-doubled int8 table (`[D, 32]`,
+//!   ~8 MiB at `D = 2^18`): [`Detector`] is immutable, `Send + Sync`, and
+//!   exposes infallible `detect` and `detect_batch` methods with no fixed
+//!   batch or token limits (share `&Detector` across threads or `rayon`).
 
+pub mod detector;
 pub mod features;
 pub mod hash;
+#[cfg(feature = "hub")]
 pub mod hub;
-pub mod jit;
 pub mod model;
 pub mod route;
+pub mod simd;
 
-pub use jit::{BulkDetector, SingleDetector};
+pub use detector::{Detector, DetectorError};
 pub use route::{Route, ScriptGroup};
 
 // The language inventory is re-exported wholesale so callers never need a

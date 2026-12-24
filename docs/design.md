@@ -51,9 +51,9 @@ group's slice of the folded table.
 
 ## Feature pipeline
 
-Implemented in `crates/spellman-detector/src/features.rs`, mirrored
-bit-for-bit in `spellman_train/features.py` (see
-[parity contract](#the-rustpython-parity-contract)). Pipeline per document:
+Implemented in `crates/spellman-detector/src/features.rs`, frozen by
+`crates/spellman-detector/fixtures/hash_vectors.json`, and reused directly by
+`crates/spellman-train`. Pipeline per document:
 
 ```
 text ─▶ whitespace split ─▶ per-word: strip leading '#', classify, lowercase
@@ -99,8 +99,8 @@ Guards, each deliberate:
 
 Measured against regex alternatives for the classifier: 29 ns/word
 hand-rolled vs 67 ns/word for a 5-alternative DFA `is_match` and 83 ns with
-captures (PikeVM) — and the hand classifier keeps the Rust↔Python
-bit-parity contract out of regex-engine semantics.
+captures (PikeVM) — and the hand classifier keeps feature extraction
+deterministic and free of regex-engine semantics.
 
 ### Casing, boundaries, packing
 
@@ -164,8 +164,8 @@ unchanged.
 - **Signed hashing** (extra hash bit → ±1): bucket collisions between
   opposing signs cancel in expectation (Weinberger et al. 2009), halving
   the effective collision damage in a mean-pooled sum.
-- Mixers are u32 multiply/xor/shift only, so the identical function
-  exists in numpy (training) and could run in svod tensor ops on-device.
+- Mixers are u32 multiply/xor/shift only, so they vectorize cleanly
+  across SIMD lanes.
 
 Three mixers selectable per model (`hash` field in model metadata):
 
@@ -199,9 +199,9 @@ tokens → signed bucket ids → E [D+1, dim] → mean-pool → Linear(dim, C) �
   n-grams landing in never-updated buckets fold to arbitrary nonzero
   scores — verified failure: `"sweatshirt"` alone scored bul 1.0. With
   zero-init, untrained buckets fold to exactly-zero logits.
-- Trained in f32 (PyTorch, AdamW, linear LR decay to zero across epochs);
-  the fold is rounded to f16 once and stored as int8 with per-column
-  scales.
+- Trained in f32 (`crates/spellman-train`, AdamW / `LazyAdamW`, linear LR decay
+  to `1e-5` across epochs); the fold is rounded to f16 once and stored as int8
+  with per-column scales.
 
 ### The algebraic fold
 
@@ -214,9 +214,9 @@ artifact carries only `P` and `bias` — everything the runtime loads
 (8 MB instead of 41 MB at D = 2^17); the unfused `E`/`W` are
 training-side state.
 
-Signed hashing folds into the table *layout* at load: the JIT gather
-table is `cat([P, -P])` of shape `[2(D+1), C]`, so a token's sign selects
-the row block and the runtime graph needs no multiplies.
+- Signed hashing packs the sign into bit 31 of the `u32` token, and the
+  un-doubled `[D, 32]` table applies it via a branchless XOR mask +
+  `neg_count` correction in `i32` (see [Runtime](#runtime)).
 
 ### Export contract
 
@@ -253,106 +253,95 @@ the int8 table directly (exact in i32) and applies the scales once per
 document at read-out. Export quantizes the f16-rounded fold and gates the
 result against validation accuracy (`--quant-max-drop`, default 0.2pp).
 
-History: f16, row-scaled int8 and fp8 stores were supported too, all
-dequantized into an f16 table. int8 and fp8 landed within ±0.02pp of f16
-on both referees at half the size; int8 *compute* — first rejected
-because svod's i8→i16→i32 cast chain never beat f16 under BEAM — won
-once the plans compiled a fixed batch and svod (alpha.7) summed i8 in i32
-directly: ~1.4× end to end, faster on every path measured. With nothing
-left in favor of the other formats they were dropped; the loader rejects
-them and `spellman-train quantize` converts an old artifact
-bit-identically to the int8-col export.
+History: f16, row-scaled int8 and fp8 stores were supported too. int8 and
+fp8 landed within ±0.02pp of f16 on both referees at half the size; with
+nothing left in favor of the other formats they were dropped and the loader
+rejects them.
 
 ## Runtime
 
-All inference runs through compiled [svod] execution plans
-(`crates/spellman-detector/src/jit.rs`); weights land on the default
-device at load time (`svod_tensor::set_default_device` for GPU). Models
-load from a local directory or straight from the Hugging Face Hub
-(`BulkDetector::from_hub`, the `hub` module — same wiring as svod's own
-models).
+All inference runs on CPU through the unified, immutable [`Detector`](../crates/spellman-detector/src/detector.rs)
+using safe, runtime-dispatched `fearless_simd` kernels
+(`crates/spellman-detector/src/simd.rs`). There is no JIT compiler, no C
+toolchain dependency at build or run time, no fixed batch size, and no fixed
+token budget `K`.
 
-The graph is deliberately minimal — an int8 gather and one reduction,
-exact in i32:
+### Aligned un-doubled int8 table
+
+The folded table `P` is stored as `[D]` 32-byte-aligned rows (`TableRow([i8; 32])`,
+trailing columns 30..32 zeroed so no row straddles a 64-byte cache line).
+Keeping `P` un-doubled (~8 MiB at `D = 2^18` instead of 16 MiB) improves L2/L3
+cache residency.
+
+Signed hashing packs each token into a single `u32`:
 
 ```text
-idx [b, K] i32 ──gather──> table rows [b, K, C] i8 ──sum over K──> [b, C] i32
+packed = (h >> (32 - log2_d)) | (h << 31)
 ```
 
-Shape specialization is the core trick:
+- `bucket = (packed as usize) & ((1 << log2_d) - 1)`
+- `mask = ((packed as i32) >> 31) as i8` (`0x00` for `+`, `0xFF` for `-`)
+- `neg_bit = (packed >> 31) as i32` (`0` for `+`, `1` for `-`)
 
-- **K (tokens per document) is a compile-time constant baked into the
-  plan** — never a symbolic variable — so the scheduler specializes every
-  kernel for the fixed sequence length. Rows are zero-padded to K;
-  padding gathers the all-zero row, so the sum is unaffected. Rows longer
-  than K are chunk-accumulated over several executes (the folded score is
-  additive over feature ids), so nothing is truncated.
-- **The batch dimension is a compile-time constant too**
-  (`with_b_fixed(max_batch)`; `SingleDetector` is the B = 1 case). It
-  used to be symbolic, rebound per call — and that capped the kernel at
-  6 threads: svod threads a loop axis only when its range is a constant
-  that a thread count divides, so the only splittable axis was the 30-way
-  class axis (30 = 6 × 5). With B = 512 the batch axis splits 32-way and
-  the gather scales with the machine (Tatoeba 3.5 → 1.9 µs/sample under
-  BEAM on the 7950X3D; 11 → 2.0 µs on the heuristic schedule). The price
-  is that a partial batch pays for its padded rows, so bulk callers fill
-  their batches and one-shot callers use `SingleDetector`.
-- **A small plan ladder over K (64 / 256 / top rung), chosen per call**
-  by the longest row: the kernel does B × K work whatever the rows hold,
-  so a batch of single words on a K=1024 plan was ~98% padding. The
-  ladder's plans share one realized ±P table. Fragment-level scoring
-  (the `assess` word/pair/triple ladder) went from 10.8 to 0.8 µs/row.
-- **The doubled `[P; -P]` table stays** (signed index = `bucket` or
-  `D+1+bucket` selects the block). A `P`-only table with the sign decoded
-  in the graph was tried: decoding inside the gather kernel (`where` on
-  the gathered rows) broke its fused widen-and-add (~40% slower); a
-  materialized decode (`contiguous()`) plus a ±1 multiply made one-thread
-  plans and replicas ~6–7% faster, but the default svod-threaded bulk path
-  3.4× slower (0.96 → 3.28 µs/sample, held-out, int8-col, batch 4096, M4
-  Max) — reverted.
-- **Mean-pooling, bias, softmax, argmax run host-side at read-out** (30
-  floats per document): featurization already knows each document's exact
-  token count, so the graph needs no count computation. The i32 sums
-  widen to f32 there, each multiplied by its column scale.
+### Branchless, overflow-proof `i8 → i16 → i32` accumulation
 
-**Featurization:** one indexed rayon task per row walks the text once:
-the packer emits every n-gram key into a per-thread buffer while each
-character's script is counted for routing, then a vectorized loop hashes
-the whole key slice into signed indices. Script-routed rows stop there;
-the rest keep their full token stream (the exact count picks the rung and
-drives the mean-pool), and an indexed parallel copy lands them in the
-plan's host-mapped input buffer through a typed view. Inside a rayon
-worker (one replica per worker) all of this runs inline instead. An
-earlier `par_bridge` streaming write was dropped: a bridged iterator is a
-mutex plus a `yield_now` spin per item, and 512 tiny rows over 32 workers
-showed up as ~1,300 `sched_yield` calls per batch.
+For every `x: i8` in `-128..=127`:
 
-Measured on the shipped model (Apple Silicon, k=1024, full held-out
-mix): **4.6 µs/sample bulk** (~215k docs/s) at `BEAM=16` and **3.7 µs
-single document** from width 4 up. The beam scheduler is worth ~2×
-bulk / ~6× single over the default heuristics; bulk keeps improving
-through BEAM=16, single-document saturates at 4, and BEAM≥24 regresses
-as plan preparation grows.
+- If `neg == 0`: `(x ^ 0x00) as i16 ==  x`, `neg_count += 0`
+- If `neg == 1`: `(x ^ 0xFF) as i16 == -x - 1`, `neg_count += 1`
 
-The weight constant is built born-2-D (`Tensor::from_raw_bytes`) so the
-buffer → cast → neg → cat chain stays fully lazy and the plan folds it
-at prepare — the svod state-dict load idiom. A reshape between the
-buffer and the cast breaks the embedding fusion (~2.4×, measured), and
-explicit boundaries are worse still: an eager `realize()` at load pays
-an out-of-plan scheduling pass and blocks inlining; a `contiguous()`
-marker lands on the execution path (60× single-doc, measured).
+Summing `x ^ mask` into `i16` accumulators in chunks of **255** tokens stays
+strictly inside `[-32640, 32385] ⊂ [i16::MIN, i16::MAX]` even if every lane is
+`-128i8`. Each chunk widens `i16 → i32` into the outer accumulators, and adding
+`neg_count` once per lane in `i32` at the end produces the exact `Σ (±x)`.
+Documents exceeding 16M tokens are chunked in 8M-token slices to keep `i32`
+accumulation overflow-proof for arbitrarily large inputs.
 
-## The Rust↔Python parity contract
+### Feature hashing, featurization, and readout
 
-The feature pipeline exists twice — Rust runtime, Python training — and
-every trained model is invalid if they drift.
-`spellman_train/features.py`
-mirrors `features.rs`/`hash.rs` bit-for-bit, including a numpy-vectorized
-batch path (`bucket_tokens_flat`) asserted bit-identical to the scalar
-reference. `uv run spellman-train gen-fixtures` regenerates
-`crates/spellman-detector/fixtures/hash_vectors.json` from the Python side;
-`cargo test` verifies the Rust side against it. Both implementations were
-written from the same spec; the fixture is the arbiter.
+- For the default `n_min = 1, n_max = 5` window, `Detector::detect` runs a
+  fused L1-resident chunked pipeline (`features::with_fused_1_5` →
+  `simd::fmix32_accumulate_into`): a fixed per-thread 1024-key buffer (8 KB keys
+  + 4 KB tokens = 12 KB total, zero per-call `_bzero`, zero unbounded heap
+  growth) with the flush check hoisted to once per word and early Kana
+  (`Lang::Jpn`) short-circuiting. Unbroken non-sentinel words > 126 UTF-8 bytes
+  fall back to a `#[cold]` streaming helper.
+- `fmix32` runs at native SIMD width via `fearless_simd` directly into packed
+  `u32` tokens (`fmix32_pack_tokens`), with a scalar tail.
+- Other n-gram windows use `features::with_routed_tokens` (single-pass fused
+  routing and key extraction reusing thread-local scratch buffers).
+- Readout (`simd::readout_softmax`) fuses `i32 → f32` scale/bias FMA, branchless
+  SIMD tree argmax (highest index wins ties; padding lanes carry
+  `bias = f32::NEG_INFINITY`), and a degree-6 Cody-Waite `fast_exp_neg_f32x8`
+  softmax (`< 1e-6` error on `[-100, 0]`, exact `0.0` for `x <= -87`).
+- `Detector` is `Send + Sync` with `&self` methods (`detect`, `detect_batch`)
+  so callers can share one instance directly across threads or any parallel
+  pool (e.g. `rayon` with `with_min_len(64)`) with zero penalty.
+
+## Pure-Rust CPU trainer
+
+`crates/spellman-train` trains the exact same folded linear model in pure safe
+Rust (`fearless_simd` + `rayon`, zero Python/GPU):
+
+- Streaming multi-shard Parquet (`Utf8`, `LargeUtf8`, `Utf8View`; zstd, snappy,
+  gzip), JSONL, and TSV loading with 2-pass per-language capping and zero
+  raw-string retention.
+- Zero-initialized embeddings (`[D, dim]`), signed mean-pool, linear head
+  (`dim × 30`), softmax cross-entropy, and bucket-sharded parallel SIMD
+  `LazyAdamW` (exact decoupled weight decay via precomputed `log_keep` prefix
+  sum, plus `--dense` mode).
+- Optional `--lexical-dropout` using bit 30 (`LEXICAL_FLAG`) on packed `u32`
+  training tokens.
+- Exports `model.json` + `model.safetensors` (`int8/column` quantized from the
+  f16-rounded fold `P = E·W^T`, gated by `--quant-max-drop`, with 5th-percentile
+  `theta` calibration).
+
+## Compatibility fixture
+
+`crates/spellman-detector/fixtures/hash_vectors.json` freezes the v3 feature
+and hash contract (canonicalizing tokenizer, lexical word-ngram channel,
+`fmix32` / `murmur2` / `multiply_shift`). `cargo test` verifies `token_keys`
+and `bucket_tokens` against it so shipped v3 models remain compatible.
 
 ## Optimization inventory
 
@@ -363,13 +352,11 @@ Measured decisions, in the order they pay off:
 | algebraic fold P = E·W | scoring = lookup + add, no matmul (whichlang-class throughput) |
 | zero-init embeddings | untrained buckets → exactly-zero logits (fixed `"sweatshirt"` → bul 1.0) |
 | sentinel canonicalization | wild referee 72.49% → 92.35%; ~30 neutral n-grams vs ~125 per URL |
-| int8 `P` with per-column scales, scored in int8 | −50% artifact vs f16 at ±0.02pp; ~1.4× faster end to end; the only supported store |
+| int8 `P` with per-column scales, scored in int8 | −50% artifact vs f16 at ±0.02pp; un-doubled `[D, 32]` aligned table (~8 MiB at `D = 2^18`) |
 | hand word classifier | 29 ns/word vs 67 ns (DFA) / 83 ns (PikeVM) |
 | high-bit buckets + fmix32 | chi²/dof 1.006 at D = 2^17; XXH3 rejected |
-| constant-K JIT plan | 4.6 µs/sample bulk (BEAM=16), 3.7 µs single-doc (BEAM≥4); beam = ~2× bulk / ~6× single over the default scheduler |
-| i8 gather, exact i32 sum | no rounding in the sum; scales applied once per document at read-out |
-| zero-copy featurization | rayon writes indices directly into the plan's host-mapped buffer |
-| numpy-vectorized training featurizer | batch featurization asserted bit-identical to the scalar contract |
+| `fearless_simd` runtime dispatch | safe portable NEON / AVX-512 / AVX2 / SSE2 / scalar fallback, zero C toolchain |
+| branchless XOR-mask + chunked `i16 → i32` sum | overflow-proof even for `-128i8`; halves table memory vs `[P; -P]` |
+| fused routing + thread-local buffers | single pass over text, zero heap allocation on warm threads |
 
 [whichlang]: https://github.com/quickwit-oss/whichlang
-[svod]: https://github.com/npatsakula/svod
