@@ -1,6 +1,6 @@
 [package]
 name = "spellman-data"
-version = "0.2.0"
+version = "0.4.0"
 edition = "2024"
 description = "Pure-Rust streaming dataset fetching, cleaning, diverse selection, and mixing pipeline for spellman"
 license = "MIT"
@@ -12,7 +12,7 @@ name = "spellman-data"
 path = "src/main.rs"
 
 [dependencies]
-spellman-detector = { path = "../spellman-detector", version = "0.2" }
+spellman-detector = { path = "../spellman-detector", version = "0.4" }
 clap = { version = "4", default-features = false, features = ["std", "derive", "help", "usage", "error-context"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"

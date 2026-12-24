@@ -69,7 +69,7 @@
               inherit cargoArtifacts;
               # the root manifest is virtual; give the store path a real name
               pname = "spellman";
-              version = "0.2.0";
+              version = "0.4.0";
               meta.mainProgram = "spellman";
             }
           );

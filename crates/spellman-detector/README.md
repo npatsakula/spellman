@@ -43,7 +43,7 @@ The `hub` feature (Hugging Face Hub downloads via `hf-hub`/`ureq`) is enabled
 by default. For a minimal, zero-network build, disable defaults:
 
 ```toml
-spellman-detector = { version = "0.2", default-features = false }
+spellman-detector = { version = "0.4", default-features = false }
 ```
 
 Full design and benchmarks: the
