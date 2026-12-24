@@ -1,10 +1,6 @@
 # build artifacts (root workspace + standalone benchmarks crate)
 target/
 
-# optional local svod checkout for svod-side development (the dependency
-# comes from git; a plain clone builds without it)
-/svod
-
 # session / editor artifacts
 .zcode/
 .claude/
@@ -14,20 +10,6 @@ target/
 .env
 platforms.csv
 
-# data pipeline: downloads, caches, generated mixes — all rebuildable
-# (mix splits are also published to the HF dataset repo)
-train/cache/
-train/data*/
-train/tatoeba/
-train/.venv/
-__pycache__/
-*.pyc
-*.tar.bz2
-
-# trained-model artifacts: published on Hugging Face, or produced locally
-# by spellman-train train — never tracked
+# trained-model artifacts: published on Hugging Face — never tracked
 /model/
 /model-*/
-
-# local training outputs (models, eval TSVs) — artifacts, not source
-train/model*/

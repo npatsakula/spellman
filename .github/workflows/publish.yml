@@ -1,7 +1,6 @@
 name: Publish
 
-# Tag-driven publishing, same shape as svod's: pushing a tag `vX.Y.Z` is
-# the publish button. The workflow verifies the workspace, publishes the
+# Tag-driven publishing: pushing a tag `vX.Y.Z` is the publish button. The workflow verifies the workspace, publishes the
 # three crates to crates.io in dependency order (language -> detector ->
 # cli, waiting for each to be resolvable before the next), then creates
 # the GitHub Release automatically (draft, prerelease auto-detected from

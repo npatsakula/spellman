@@ -1,5 +1,5 @@
 {
-  description = "spellman — Cyrillic-optimized language detection with svod JIT (C backend)";
+  description = "spellman — Cyrillic-optimized language detection (pure-Rust SIMD CPU inference & training)";
 
   inputs = {
     nixpkgs.url = "github:NixOS/nixpkgs/nixos-unstable";
@@ -39,42 +39,24 @@
           filter =
             path: type:
             (craneLib.filterCargoSources path type)
-            # .cargo/config.toml carries the local build policy (overridden
-            # below by RUSTFLAGS)
+            # .cargo/config.toml carries the local build policy
             || (pkgs.lib.hasSuffix "/.cargo/config.toml" path)
-            # tests/hash_vectors.rs reads the Python-generated parity fixture
+            # tests/hash_vectors.rs reads the frozen v3 compatibility fixture
             || (pkgs.lib.hasSuffix ".json" path);
         };
 
-        # svod's default backend is the C one: plan preparation shells out to
-        # `clang` (`clang -c` → object loaded by svod's in-process ELF
-        # loader). The wrapped nixpkgs clang carries its own libc headers, so
-        # that spawned compile works inside the sandbox. hardeningDisable =
-        # "all" keeps JIT compiles identical to a distro clang: the cc
-        # wrapper's hardening flags would otherwise add -fstack-protector
-        # (undefined __stack_chk_fail in the -c object, which svod's custom
-        # ELF loader does not resolve) and -D_FORTIFY_SOURCE to a compile
-        # that may not pass -O.
-        #
-        # bindgen runs in svod-device's build.rs (headers are vendored
-        # upstream, only libclang itself is needed); openssl is linked by
-        # hf-hub through native-tls.
+        # openssl is linked by hf-hub through native-tls.
         nativeBuildInputs = with pkgs; [
-          clang
           pkg-config
           openssl.dev
         ];
 
         commonArgs = {
           inherit src nativeBuildInputs;
-          LIBCLANG_PATH = "${pkgs.libclang.lib}/lib";
-          hardeningDisable = [ "all" ];
-          # Store paths are shared through the binary cache, so they must not
-          # carry .cargo/config.toml's `target-cpu=native`: a binary built on
-          # an AVX-512 runner died with SIGILL on another. RUSTFLAGS takes
-          # precedence over build.rustflags; x86-64-v3 (AVX2) keeps the
-          # featurizer's hash loop vectorized.
-          RUSTFLAGS = "-C target-cpu=x86-64-v3";
+          # Store paths are shared through the binary cache, so override
+          # .cargo/config.toml's `target-cpu=native`: fearless_simd dispatches
+          # to AVX-512 / AVX2 / SSE2 at runtime on x86_64.
+          RUSTFLAGS = "";
         };
 
         cargoArtifacts = craneLib.buildDepsOnly commonArgs;
@@ -118,8 +100,8 @@
           );
         };
 
-        # commonArgs already puts clang/pkg-config/openssl.dev on the shell's
-        # PATH via nativeBuildInputs (and exports LIBCLANG_PATH for bindgen).
+        # commonArgs already puts pkg-config/openssl.dev on the shell's PATH
+        # via nativeBuildInputs.
         devShells.default = pkgs.mkShell (
           commonArgs
           // {

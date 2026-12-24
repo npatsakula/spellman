@@ -1,7 +1,6 @@
-//! Hugging Face Hub model sources, wired the same way as svod's own
-//! `from_hub` loaders: fetch through the standard HF cache (`hf-hub`
-//! sync API), then load from the snapshot directory. A warmed cache means
-//! the second call is a pure local load.
+//! Hugging Face Hub model sources: fetch through the standard HF cache
+//! (`hf-hub` sync API), then load from the snapshot directory. A warmed cache
+//! means the second call is a pure local load.
 //!
 //! The default repo ships one model at its root, in the runtime's only
 //! storage format (int8 with per-column scales, ~8 MB at 2^18). Other

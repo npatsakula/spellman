@@ -10,9 +10,8 @@
 //! bits (murmur2's 1.7% bias, xxh3low's Moment-Chi2 blowup) would land directly
 //! in the bucket index under `% D`, while high bits stay clean.
 //!
-//! All mixers use only u32 multiply/xor/shift so the identical function can be
-//! implemented in numpy (training) and in svod tensor ops (on-device feature
-//! extraction, if ever needed).
+//! All mixers use only u32 multiply/xor/shift so they vectorize cleanly
+//! across SIMD lanes.
 
 use std::fmt;
 use std::str::FromStr;
@@ -150,48 +149,35 @@ impl FeatureHasher {
         (bucket, h & 1 == 1)
     }
 
-    /// Hash a whole key slice into signed table indices, `out[i]` for
-    /// `keys[i]`: `bucket`, or `D+1+bucket` for negative sign — the ±q
-    /// doubled-table gather layout. `out` must be at least as long as `keys`.
-    ///
-    /// The fmix32 arm is a flat loop of `wrapping_*` u32 ops — exactly the
-    /// arithmetic [`Self::hash_u64`] performs per key, so the result is
-    /// bit-identical — in the shape LLVM's auto-vectorizer turns into SIMD
-    /// lanes across the slice (NEON on aarch64; AVX2 with
-    /// `-C target-cpu=native`). No dispatch, no unsafe: a baseline build
-    /// keeps the scalar code. Other hash ids ride the per-key path.
-    pub fn signed_indices(&self, keys: &[u64], log2_d: u32, out: &mut [i32]) {
-        debug_assert!(log2_d > 0 && log2_d < 32);
-        let out = &mut out[..keys.len()];
-        if self.id == HashId::Fmix32 {
-            let seed_k1 = self.seed.wrapping_mul(0x85EB_CA6B);
-            let d1 = (1u32 << log2_d) + 1;
-            let shift = 32 - log2_d;
-            for (o, &k) in out.iter_mut().zip(keys) {
-                let mut h = (k as u32) ^ seed_k1 ^ ((k >> 32) as u32).wrapping_mul(0xC2B2_AE35);
-                h ^= h >> 16;
-                h = h.wrapping_mul(0x85EB_CA6B);
-                h ^= h >> 13;
-                h = h.wrapping_mul(0xC2B2_AE35);
-                h ^= h >> 16;
-                *o = ((h >> shift).wrapping_add((h & 1).wrapping_mul(d1))) as i32;
-            }
-        } else {
-            for (o, &k) in out.iter_mut().zip(keys) {
-                *o = self.signed_index(k, log2_d);
-            }
-        }
+    /// Packed token of a single key: `bucket` in bits `0..log2_d` and the sign
+    /// bit (`1` = negate) in bit 31.
+    #[inline(always)]
+    pub fn packed_token(&self, key: u64, log2_d: u32) -> u32 {
+        debug_assert!(log2_d > 0 && log2_d < 31);
+        let h = self.hash_u64(key);
+        (h >> (32 - log2_d)) | (h << 31)
     }
 
-    /// Signed table index of a single key (`bucket`, or `D+1+bucket` for
-    /// negative sign) — the scalar counterpart of [`Self::signed_indices`].
-    #[inline(always)]
-    pub fn signed_index(&self, key: u64, log2_d: u32) -> i32 {
-        let (b, neg) = self.bucket(key, log2_d);
-        if neg {
-            (1i32 << log2_d) + 1 + b as i32
+    /// Hash a key slice into packed tokens (`bucket | (neg << 31)`),
+    /// writing `out[..keys.len()]`.
+    ///
+    /// Uses runtime-dispatched `fearless_simd` for `HashId::Fmix32`; other
+    /// hash ids use the scalar per-key path.
+    pub fn packed_tokens(
+        &self,
+        keys: &[u64],
+        log2_d: u32,
+        out: &mut [u32],
+        level: fearless_simd::Level,
+    ) {
+        debug_assert!(log2_d > 0 && log2_d < 31);
+        let out = &mut out[..keys.len()];
+        if self.id == HashId::Fmix32 {
+            crate::simd::fmix32_pack_tokens(level, keys, self.seed, log2_d, out);
         } else {
-            b as i32
+            for (o, &k) in out.iter_mut().zip(keys) {
+                *o = self.packed_token(k, log2_d);
+            }
         }
     }
 }
@@ -291,10 +277,7 @@ mod tests {
     }
 
     #[test]
-    fn signed_indices_matches_scalar() {
-        // The slice hasher must reproduce per-key signed_index exactly, for
-        // every hash id and over lengths that are not a multiple of any
-        // vector width.
+    fn packed_tokens_matches_scalar() {
         let mut key = 0x1357_9BDF_2468_ACE0u64;
         let keys: Vec<u64> = (0..1003)
             .map(|_| {
@@ -304,20 +287,21 @@ mod tests {
                 key
             })
             .collect();
+        let level = fearless_simd::Level::new();
         for id in HashId::ALL {
             let hasher = FeatureHasher {
                 id,
                 seed: 0x9E37_79B9,
             };
             for log2_d in [4u32, 12, 17, 18, 24] {
-                for len in [0, 1, 7, 8, 9, 1003] {
-                    let mut got = vec![0i32; len];
-                    hasher.signed_indices(&keys[..len], log2_d, &mut got);
+                for len in [0, 1, 3, 7, 8, 9, 15, 16, 17, 1003] {
+                    let mut got = vec![0u32; len];
+                    hasher.packed_tokens(&keys[..len], log2_d, &mut got, level);
                     for (i, &k) in keys[..len].iter().enumerate() {
                         assert_eq!(
                             got[i],
-                            hasher.signed_index(k, log2_d),
-                            "{id:?} log2_d={log2_d}"
+                            hasher.packed_token(k, log2_d),
+                            "{id:?} log2_d={log2_d} len={len}"
                         );
                     }
                 }

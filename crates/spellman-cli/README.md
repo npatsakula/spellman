@@ -13,7 +13,7 @@ echo "Съешь ещё этих мягких французских булок"
 # (a plain path also works; default ./model):
 spellman detect --model hf:vpermilp/spellman
 spellman eval   --model hf:vpermilp/spellman eval.tsv
-spellman bench  --single
+spellman bench
 ```
 
 See the [repository README](https://github.com/npatsakula/spellman) for the

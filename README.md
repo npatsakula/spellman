@@ -12,9 +12,9 @@ Russian/Ukrainian or Bulgarian/Macedonian.
 - **~99% accuracy** on out-of-domain sentences, **~95%** on real
   ≤19-character utterances — the regime where general detectors drop to
   70–85% ([full benchmarks](docs/benchmarks.md))
-- **~3.3 µs per document on one core** (~1.3 µs on clean sentences),
-  **~0.5 µs across all 14 cores** of an M4 Max (~2M docs/s) — two orders
-  of magnitude faster than fastText-class models
+- **~0.40 µs per document on one core** (~2.5M docs/s on Tatoeba),
+  **~0.06 µs across all cores** (~18M docs/s) — two orders of magnitude
+  faster than fastText-class models
 - **7.9 MB model**, pure Rust, no runtime dependencies beyond the crate
 - MIT licensed, and the training data is commercially clean: no
   non-commercial upstream survives the license audit
@@ -36,21 +36,23 @@ printf 'Қазақша\nHello\n' | spellman detect --model hf:vpermilp/spellman 
 From Rust (`cargo add spellman-detector`):
 
 ```rust
-use spellman_detector::{BulkDetector, SingleDetector};
+use spellman_detector::Detector;
 
-// One document at a time.
-let mut single = SingleDetector::from_hub(1024)?;
-let d = single.detect("Съешь ещё этих мягких французских булок")?;
+// Immutable, Send + Sync — share one instance across threads.
+let detector = Detector::from_hub()?;
 
-// Bulk batches.
-let mut bulk = BulkDetector::from_hub(1024, 4096)?;
-let results = bulk.detect_batch(&["Привет", "Hello"])?;
+// One document of any length (infallible).
+let d = detector.detect("Съешь ещё этих мягких французских булок");
+
+// Sequential or parallel batches.
+let seq = detector.detect_batch(&["Привет", "Hello"]);
+let par = detector.detect_batch_par(&["Привет", "Hello"]);
 ```
 
-A local model directory works too (`SingleDetector::load` /
-`BulkDetector::load`, CLI `--model <path>`); the language inventory is
-re-exported as `spellman_detector::Lang`. For GPU execution call
-`svod_tensor::set_default_device(...)` before loading.
+A local model directory works too (`Detector::load`), and the language
+inventory is re-exported as `spellman_detector::Lang`. Inference is pure
+Rust, CPU-only SIMD with no external runtime dependencies or C toolchain
+requirements.
 
 ## Languages
 
@@ -95,52 +97,21 @@ fastText-class models and ~60× faster than lingua (one thread each).
 
 ## Speed
 
-µs per document on the held-out mix, BEAM=16:
+Detection time on Tatoeba (37,051 sentences, `spellman eval`):
 
-| CPU | one thread, bulk | one thread, single document | all cores, one replica per thread | all cores, svod-threaded kernel |
-|---|---|---|---|---|
-| Apple M4 Max (14 cores) | 3.2–3.4 | 6.5–6.8 | **0.44–0.50** | 0.97–1.00 |
-| AMD Ryzen 9 7950X3D (16C/32T) | 4.5–4.6 | 4.7 | **0.74–0.75** | 5.0 |
-| AMD Ryzen AI Max+ 395 (16C/32T) | 5.2 | 11.6 | **0.44** | — |
-
-| GPU (svod device) | bulk, featurized on one thread | bulk, featurized on all cores | single document |
+| CPU | one thread | all cores | throughput (all cores) |
 |---|---|---|---|
-| AMD Radeon 8060S (the AI Max+ 395's iGPU, `AMD:0`) | 3.0 | **1.5** | 20.7 |
-| NVIDIA RTX 3060 (`CUDA:0`) | 14.0 | 16.7 | 34.3 |
+| Apple M4 Max (14 cores) | **0.40 µs/doc** | **0.06 µs/doc** | ~18.0M docs/s |
+| AMD Ryzen *(TBD)* | — | — | — |
 
-The x86 and GPU rows score v14's own 719k-row test split plus Tatoeba
-(756,306 rows); the M4 rows score the older v12-era held-out file (368,507
-rows, shorter on average), so read across a row, not down a column — the
-M4 row is due a rerun on the 719k split. Replicas are the fastest setup on
-every CPU.
+Model load takes ~1.6 ms. Single-document latency on Apple M4 Max is ~0.3 µs
+for short sentences (`spellman bench`) and ~1.1 µs for a ~300-byte paragraph.
+For multi-core workloads, share one `&Detector` (or `Arc<Detector>`) across
+threads or call `Detector::detect_batch_par`.
 
-GPUs are supported (`SVOD_DEVICE=AMD:0` / `CUDA:0`) but not worth it for
-language detection: featurization (~60% of the work) stays on the CPU, so
-CPU replicas win on every machine measured. A unified-memory iGPU is useful
-only to keep the gather off a busy CPU.
-
-For multi-core bulk work, prepare a one-thread plan (`SVOD_THREADS=1`,
-so BEAM tunes the plan for one thread) and fork one replica per worker
-(`BulkDetector::replicate` under rayon `map_init`; replicas share the
-weights). Methodology and the whichlang / lingua /
-GlotLID comparison: [docs/benchmarks.md](docs/benchmarks.md).
-
-Inference is pure table lookups: the trained network folds algebraically
-into a single quantized lookup table (`P = E·W`), executed by the [svod]
-JIT with a beam-searched schedule. No matmul, no embedding gathers. The
-bulk detector compiles a fixed batch (so the kernel threads across all
-cores) and keeps a small ladder of plans over the token budget, picking
-the smallest one that fits each batch's longest row — a batch of single
-words never pays for a 1024-token plan.
-
-The beam-searched numbers above need svod's out-of-process search
-helper (the default heuristic schedule runs ~5 µs/sample without it):
-
-```sh
-cargo install svod-tensor --bin svod-beam-worker
-export SVOD_BEAM_WORKER=~/.cargo/bin/svod-beam-worker
-BEAM=16 spellman ...   # or --beam 16 in the examples
-```
+See [docs/benchmarks.md](docs/benchmarks.md) for accuracy and baseline
+comparisons against other detectors, and [docs/design.md](docs/design.md) for
+implementation details.
 
 ## How it works
 
@@ -152,17 +123,22 @@ confidence threshold θ calibrated so the `is_uncertain` flag actually
 predicts errors. Details, measurements and the design rationale:
 [docs/design.md](docs/design.md).
 
-## Training data and reproducibility
+## Training data & pure-Rust trainer
 
-The full training mix (4.2M rows, 26 languages) is published at
-[vpermilp/spellman](https://huggingface.co/datasets/vpermilp/spellman)
-with a byte-exact recipe in its `manifest.json` and a per-upstream
-license table — rebuild it with one command from
-[docs/training.md](docs/training.md). The pipeline (source adapters,
-LID-hygiene with twin-language protection, deterministic splits,
-training, evaluation) lives in [`train/`](train); the experiment log
-with every measured decision — including the ones that failed — is
-[docs/experiments.md](docs/experiments.md).
+The published training mix (4.2M rows, 26 languages) and model weights live at
+[vpermilp/spellman](https://huggingface.co/datasets/vpermilp/spellman).
+Frozen evaluation TSVs live in [`eval/`](eval).
+
+Training is available in pure Rust via [`crates/spellman-train`](crates/spellman-train)
+(CPU-only, zero Python or GPU dependencies):
+
+```bash
+# Train from a Parquet dataset directory (data/{train,val,test}-*.parquet)
+cargo run --release -p spellman-train -- --data /path/to/dataset --out model
+
+# Quick run from a single TSV/JSONL/Parquet file with stratified val split
+cargo run --release -p spellman-train -- --train eval/tatoeba_eval.tsv --val-fraction 0.1 --out model
+```
 
 ## FAQ
 
@@ -184,8 +160,7 @@ consumes a single prepared Tatoeba dump. It covers 10 of our 30 classes
 and scores 27% on this workload counting its missing languages as
 errors.
 
-**Do I need a GPU?** No — the numbers above are CPU. GPU execution
-exists through svod but is unnecessary at these speeds.
+**Do I need a GPU?** No — inference is pure-Rust CPU-only SIMD.
 
 **What about languages outside the 30?** Out of scope by design;
 GlotLID (2,102 labels) is the right tool for broad coverage, at ~100×
@@ -206,4 +181,3 @@ SOTA); rurban/SMHasher hash-quality tables; the FineWeb-2 report
 
 [whichlang]: https://github.com/quickwit-oss/whichlang
 [lingua]: https://github.com/pemistahl/lingua-rs
-[svod]: https://github.com/npatsakula/svod

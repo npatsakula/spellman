@@ -18,10 +18,7 @@ use std::collections::HashMap;
 use std::fs;
 use std::path::PathBuf;
 
-use spellman_detector::{BulkDetector, Lang};
-
-const K: usize = 1024;
-const MAX_BATCH: usize = 512;
+use spellman_detector::{Detector, Lang};
 
 struct Args {
     model: PathBuf,
@@ -128,23 +125,18 @@ fn fragments(rows: &[(Lang, String)], n: usize) -> Vec<(Lang, String)> {
 }
 
 /// Batch-detect `items` and tally per-gold-language accuracy.
-fn tally_fragments(
-    detector: &mut BulkDetector,
-    items: &[(Lang, String)],
-) -> Result<Tally, Box<dyn std::error::Error>> {
+fn tally_fragments(detector: &Detector, items: &[(Lang, String)]) -> Tally {
     let mut tally = Tally::default();
-    for chunk in items.chunks(MAX_BATCH) {
-        let texts: Vec<&str> = chunk.iter().map(|(_, t)| t.as_str()).collect();
-        for ((gold, _), det) in chunk.iter().zip(detector.detect_batch(&texts)?) {
-            tally.record(*gold, det.lang == Some(*gold));
-        }
+    let texts: Vec<&str> = items.iter().map(|(_, t)| t.as_str()).collect();
+    for ((gold, _), det) in items.iter().zip(detector.detect_batch_par(&texts)) {
+        tally.record(*gold, det.lang == Some(*gold));
     }
-    Ok(tally)
+    tally
 }
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let args = parse_args()?;
-    let mut detector = BulkDetector::load(&args.model, K, MAX_BATCH)?;
+    let detector = Detector::load(&args.model)?;
 
     let mut rows: Vec<(Lang, String)> = Vec::new();
     for path in &args.eval_files {
@@ -170,28 +162,26 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut n_unknown = 0usize;
     // gold -> capped list of (pred, conf, uncertain, text)
     let mut errors: HashMap<Lang, Vec<(Lang, f32, bool, String)>> = HashMap::new();
-    for chunk in rows.chunks(MAX_BATCH) {
-        let texts: Vec<&str> = chunk.iter().map(|(_, t)| t.as_str()).collect();
-        for ((gold, text), det) in chunk.iter().zip(detector.detect_batch(&texts)?) {
-            let bucket = match text.chars().count() {
-                0..=20 => 0,
-                21..=100 => 1,
-                _ => 2,
-            };
-            length_buckets[bucket].0 += usize::from(det.lang == Some(*gold));
-            length_buckets[bucket].1 += 1;
-            match det.lang {
-                Some(pred) => {
-                    *confusion.counts.entry((*gold, pred)).or_default() += 1;
-                    if pred != *gold {
-                        let errs = errors.entry(*gold).or_default();
-                        if errs.len() < args.dump_per_lang {
-                            errs.push((pred, det.confidence, det.is_uncertain, text.clone()));
-                        }
+    let texts: Vec<&str> = rows.iter().map(|(_, t)| t.as_str()).collect();
+    for ((gold, text), det) in rows.iter().zip(detector.detect_batch_par(&texts)) {
+        let bucket = match text.chars().count() {
+            0..=20 => 0,
+            21..=100 => 1,
+            _ => 2,
+        };
+        length_buckets[bucket].0 += usize::from(det.lang == Some(*gold));
+        length_buckets[bucket].1 += 1;
+        match det.lang {
+            Some(pred) => {
+                *confusion.counts.entry((*gold, pred)).or_default() += 1;
+                if pred != *gold {
+                    let errs = errors.entry(*gold).or_default();
+                    if errs.len() < args.dump_per_lang {
+                        errs.push((pred, det.confidence, det.is_uncertain, text.clone()));
                     }
                 }
-                None => n_unknown += 1,
             }
+            None => n_unknown += 1,
         }
     }
 
@@ -236,9 +226,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     );
 
     // ---- Granularity ladder (lingua-style) ----
-    let word_tally = tally_fragments(&mut detector, &fragments(&rows, 1))?;
-    let pair_tally = tally_fragments(&mut detector, &fragments(&rows, 2))?;
-    let triple_tally = tally_fragments(&mut detector, &fragments(&rows, 3))?;
+    let word_tally = tally_fragments(&detector, &fragments(&rows, 1));
+    let pair_tally = tally_fragments(&detector, &fragments(&rows, 2));
+    let triple_tally = tally_fragments(&detector, &fragments(&rows, 3));
     println!();
     println!("granularity ladder (accuracy on fragments derived from the eval texts):");
     println!("  lang   word   pair  triple   text");

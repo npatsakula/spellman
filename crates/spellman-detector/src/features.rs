@@ -39,9 +39,8 @@
 //! extraction stays streaming and K-truncation keeps a proportional mix of
 //! both channels in long documents.
 //!
-//! The output of [`token_keys`] is stable across versions and identical to the
-//! Python training implementation (verified against
-//! `fixtures/hash_vectors.json`).
+//! The output of [`token_keys`] is stable across versions (verified against
+//! the frozen v3 compatibility fixture `fixtures/hash_vectors.json`).
 
 /// Word-begin boundary marker.
 pub const BOW: char = '\u{2}';
@@ -120,8 +119,6 @@ pub const TAG_WORD: u64 = 6u64.wrapping_mul(0x9E37_79B9_7F4A_7C15);
 pub const TAG_BIGRAM: u64 = 7u64.wrapping_mul(0x9E37_79B9_7F4A_7C15);
 
 /// FNV-1a 64-bit offset basis and prime: the word-hash channel's mixer.
-/// Chosen over byte-based hashes so the exact same arithmetic (u64
-/// multiply/xor over codepoint values) mirrors losslessly in numpy.
 pub const FNV_OFFSET: u64 = 0xcbf2_9ce4_8422_2325;
 pub const FNV_PRIME: u64 = 0x0000_0100_0000_01b3;
 
@@ -158,9 +155,9 @@ pub fn word_bigram_key(prev: u64, cur: u64) -> u64 {
 /// Lowercase fast path for the scripts this detector routes: ASCII and the
 /// main Cyrillic block А-Я are simple +0x20 offsets; the Cyrillic supplement
 /// block U+0400-U+040F (Ё І Ї Є …) is a uniform +0x50. Both match
-/// `char::to_lowercase` and Python's `str.lower()` exactly for these
-/// ranges. Returns `None` for everything else (caller falls back to the
-/// full Unicode mapping, which may expand to multiple codepoints).
+/// `char::to_lowercase` exactly for these ranges. Returns `None` for
+/// everything else (caller falls back to the full Unicode mapping, which
+/// may expand to multiple codepoints).
 #[inline]
 fn fast_lower(c: char) -> Option<char> {
     match c {
@@ -172,8 +169,7 @@ fn fast_lower(c: char) -> Option<char> {
 }
 
 /// Structural class of a whitespace-delimited word (after a leading `#` has
-/// been stripped). Pure ASCII byte checks — no Unicode tables, so the Python
-/// mirror is bit-exact by construction.
+/// been stripped). Pure ASCII byte checks — no Unicode tables or regex.
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub enum WordClass {
     /// Ordinary word: packed as-is.
@@ -195,7 +191,7 @@ fn starts_with_ignore_case(word: &str, prefix: &str) -> bool {
 
 /// `letters/digits/hyphens/dots`, non-empty labels, alphabetic TLD of
 /// length ≥ 2 (`t.co` yes, `a.b` no — protects `U.S.A.`-style abbreviations,
-/// whose final label is a single letter).
+/// whose final label is a single letter). Zero-allocation single pass.
 fn is_ascii_domain(s: &str) -> bool {
     if !s.is_ascii() || !s.contains('.') {
         return false;
@@ -206,27 +202,52 @@ fn is_ascii_domain(s: &str) -> bool {
     {
         return false;
     }
-    let labels: Vec<&str> = s.split('.').collect();
-    if labels.iter().any(|l| l.is_empty()) {
-        return false;
+    let mut last = "";
+    for label in s.split('.') {
+        if label.is_empty() {
+            return false;
+        }
+        last = label;
     }
-    let tld = labels[labels.len() - 1];
-    tld.len() >= 2 && tld.bytes().all(|b| b.is_ascii_alphabetic())
+    last.len() >= 2 && last.bytes().all(|b| b.is_ascii_alphabetic())
 }
 
 /// Classify one word. Evaluation order matters and is part of the contract:
 /// mention → URL prefix → email → digit-bearing ASCII → bare domain → word.
+#[inline]
 pub fn classify_word(word: &str) -> WordClass {
+    let bytes = word.as_bytes();
     // Fast negative: a leading non-ASCII byte rules out every class — the
     // mention marker and the URL prefixes are leading ASCII, and email
     // locals, digit tokens and bare domains must be all-ASCII — so
     // Cyrillic-initial words (the common case) classify without scanning.
-    if word.as_bytes().first().is_some_and(|&b| b >= 0x80) {
+    let Some(&first) = bytes.first() else {
+        return WordClass::Word;
+    };
+    if first >= 0x80 {
         return WordClass::Word;
     }
-    if word.len() > 1 && word.starts_with('@') {
-        return WordClass::Mention;
+    if first == b'@' {
+        return if bytes.len() > 1 {
+            WordClass::Mention
+        } else {
+            WordClass::Word
+        };
     }
+    // Single-pass guard: every remaining class (URL, email, digit, domain)
+    // contains at least one of '.', ':', '@', or an ASCII digit.
+    if !bytes
+        .iter()
+        .any(|&b| b == b'.' || b == b':' || b == b'@' || b.is_ascii_digit())
+    {
+        return WordClass::Word;
+    }
+    classify_word_slow(word)
+}
+
+#[cold]
+#[inline(never)]
+fn classify_word_slow(word: &str) -> WordClass {
     if starts_with_ignore_case(word, "http://")
         || starts_with_ignore_case(word, "https://")
         || starts_with_ignore_case(word, "www.")
@@ -252,13 +273,599 @@ pub fn classify_word(word: &str) -> WordClass {
     WordClass::Word
 }
 
-/// Extract packed n-gram keys from `text`, in encounter order.
+/// Inline ASCII-fast-path whitespace splitter bit-identical to
+/// `str::split_whitespace()`.
 ///
-/// Convenience wrapper around the streaming [`for_each_key`]; allocates one
-/// output vector (reserved from the byte length).
+/// Only lead bytes `0xC2`, `0xE1`, `0xE2`, `0xE3` can start a non-ASCII Unicode
+/// `White_Space` codepoint (Cyrillic `0xD0..=0xD3` never does).
+#[inline(always)]
+fn for_each_word<'a>(text: &'a str, mut f: impl FnMut(&'a str)) {
+    let bytes = text.as_bytes();
+    let len = bytes.len();
+    let mut i = 0usize;
+    while i < len {
+        // Skip leading whitespace.
+        while i < len {
+            let b = bytes[i];
+            if b == b' ' || b.wrapping_sub(0x09) <= 4 {
+                i += 1;
+            } else if matches!(b, 0xC2 | 0xE1 | 0xE2 | 0xE3) {
+                let c = text[i..].chars().next().unwrap();
+                if c.is_whitespace() {
+                    i += c.len_utf8();
+                } else {
+                    break;
+                }
+            } else {
+                break;
+            }
+        }
+        if i >= len {
+            break;
+        }
+        let start = i;
+        // Scan until next whitespace.
+        while i < len {
+            let b = bytes[i];
+            if b == b' ' || b.wrapping_sub(0x09) <= 4 {
+                break;
+            } else if matches!(b, 0xC2 | 0xE1 | 0xE2 | 0xE3) {
+                let c = text[i..].chars().next().unwrap();
+                if c.is_whitespace() {
+                    break;
+                }
+                i += c.len_utf8();
+            } else {
+                i += 1;
+            }
+        }
+        f(&text[start..i]);
+    }
+}
+
+/// Upper bound on keys emitted by `n_min == 1 && n_max == 5` for any valid UTF-8
+/// string of `byte_len` bytes (worst case: 2-byte UTF-8 chars expanding to 3
+/// lowercase chars + BOW/EOW/unigram/bigram).
+#[inline(always)]
+fn max_keys_1_5(byte_len: usize) -> usize {
+    byte_len.saturating_mul(8).saturating_add(16)
+}
+
+#[inline(always)]
+fn write_one_slice(rem: &mut &mut [u64], key: u64) {
+    if let Some((slot, rest)) = std::mem::take(rem).split_first_mut() {
+        *slot = key;
+        *rem = rest;
+    }
+}
+
+#[inline(always)]
+fn feed_1_5_slice(rem: &mut &mut [u64], r: &mut u64, len: &mut usize, c: u64) {
+    let nr = (*r << CP_BITS) | (c & CP_MASK);
+    *r = nr;
+    let nl = *len + 1;
+    *len = nl;
+    if nl >= 5 {
+        if let Some((dst, rest)) = std::mem::take(rem).split_first_chunk_mut::<5>() {
+            dst[0] = (nr & M1) ^ N_TAG[1];
+            dst[1] = (nr & M2) ^ N_TAG[2];
+            dst[2] = (nr & M3) ^ N_TAG[3];
+            dst[3] = nr ^ N_TAG[4];
+            dst[4] = nr ^ N_TAG[5];
+            *rem = rest;
+        }
+        return;
+    }
+    match nl {
+        1 => write_one_slice(rem, (nr & M1) ^ N_TAG[1]),
+        2 => {
+            if let Some((dst, rest)) = std::mem::take(rem).split_first_chunk_mut::<2>() {
+                dst[0] = (nr & M1) ^ N_TAG[1];
+                dst[1] = (nr & M2) ^ N_TAG[2];
+                *rem = rest;
+            }
+        }
+        3 => {
+            if let Some((dst, rest)) = std::mem::take(rem).split_first_chunk_mut::<3>() {
+                dst[0] = (nr & M1) ^ N_TAG[1];
+                dst[1] = (nr & M2) ^ N_TAG[2];
+                dst[2] = (nr & M3) ^ N_TAG[3];
+                *rem = rest;
+            }
+        }
+        _ => {
+            if let Some((dst, rest)) = std::mem::take(rem).split_first_chunk_mut::<4>() {
+                dst[0] = (nr & M1) ^ N_TAG[1];
+                dst[1] = (nr & M2) ^ N_TAG[2];
+                dst[2] = (nr & M3) ^ N_TAG[3];
+                dst[3] = nr ^ N_TAG[4];
+                *rem = rest;
+            }
+        }
+    }
+}
+
+#[cold]
+#[inline(never)]
+fn non_ascii_ws_len(s: &str) -> Option<usize> {
+    let c = s.chars().next()?;
+    if c.is_whitespace() {
+        Some(c.len_utf8())
+    } else {
+        None
+    }
+}
+
+#[cold]
+#[inline(never)]
+fn handle_sentinel<const COUNT_SCRIPTS: bool>(
+    word: &str,
+    sentinel: char,
+    rem: &mut &mut [u64],
+    r: &mut u64,
+    wlen: &mut usize,
+    h: &mut u64,
+    scripts: &mut crate::route::ScriptCounts,
+) {
+    if COUNT_SCRIPTS {
+        for c in word.chars() {
+            scripts.add(c);
+        }
+    }
+    feed_1_5_slice(rem, r, wlen, sentinel as u64);
+    *h = fnv_step(*h, sentinel as u64);
+}
+
+#[cold]
+#[inline(never)]
+fn handle_rare_char<const COUNT_SCRIPTS: bool>(
+    tail: &str,
+    rem: &mut &mut [u64],
+    r: &mut u64,
+    wlen: &mut usize,
+    h: &mut u64,
+    scripts: &mut crate::route::ScriptCounts,
+) -> usize {
+    let c = tail.chars().next().unwrap();
+    if COUNT_SCRIPTS {
+        scripts.add(c);
+    }
+    match fast_lower(c) {
+        Some(lc) => {
+            feed_1_5_slice(rem, r, wlen, lc as u64);
+            *h = fnv_step(*h, lc as u64);
+        }
+        None => {
+            for lc in c.to_lowercase() {
+                feed_1_5_slice(rem, r, wlen, lc as u64);
+                *h = fnv_step(*h, lc as u64);
+            }
+        }
+    }
+    c.len_utf8()
+}
+
+/// Specialized flat-slice key extractor for the default `n_min == 1 && n_max == 5`
+/// window.
+///
+/// The word loop is inlined directly (no closure boundary), rare paths
+/// (sentinels, non-ASCII whitespace, extended Unicode) are outlined `#[cold]`,
+/// and the hot ASCII/Cyrillic character loop has a single `feed_1_5_slice` call
+/// site with zero function calls so LLVM keeps tag/mask NEON vectors and all
+/// loop state in registers.
+#[inline(always)]
+fn extract_keys_1_5_impl<const COUNT_SCRIPTS: bool>(
+    text: &str,
+    buf: &mut [u64],
+) -> (usize, crate::route::ScriptCounts) {
+    let total_len = buf.len();
+    let mut rem: &mut [u64] = buf;
+    let mut prev_word: u64 = 0;
+    let mut has_prev = false;
+    let mut scripts = crate::route::ScriptCounts::default();
+    let mut lat_count: usize = 0;
+    let mut cyr_count: usize = 0;
+
+    let bytes = text.as_bytes();
+    let text_len = bytes.len();
+    let mut wi = 0usize;
+
+    while wi < text_len {
+        // Skip leading whitespace.
+        while wi < text_len {
+            let b = bytes[wi];
+            if b == b' ' || b.wrapping_sub(0x09) <= 4 {
+                wi += 1;
+            } else if matches!(b, 0xC2 | 0xE1 | 0xE2 | 0xE3) {
+                if let Some(step) = non_ascii_ws_len(&text[wi..]) {
+                    wi += step;
+                } else {
+                    break;
+                }
+            } else {
+                break;
+            }
+        }
+        if wi >= text_len {
+            break;
+        }
+        let start = wi;
+        // Scan until next whitespace.
+        while wi < text_len {
+            let b = bytes[wi];
+            if b == b' ' || b.wrapping_sub(0x09) <= 4 {
+                break;
+            } else if matches!(b, 0xC2 | 0xE1 | 0xE2 | 0xE3) {
+                if non_ascii_ws_len(&text[wi..]).is_some() {
+                    break;
+                }
+                wi += text[wi..].chars().next().unwrap().len_utf8();
+            } else {
+                wi += 1;
+            }
+        }
+
+        let word = &text[start..wi];
+        let word = word.strip_prefix('#').unwrap_or(word);
+        if word.is_empty() {
+            continue;
+        }
+        let sentinel = match classify_word(word) {
+            WordClass::Word => None,
+            WordClass::Url => Some(SENTINEL_URL),
+            WordClass::Email => Some(SENTINEL_EMAIL),
+            WordClass::Mention => Some(SENTINEL_MENTION),
+            WordClass::Num => Some(SENTINEL_NUM),
+        };
+        let mut h: u64 = FNV_OFFSET;
+
+        // Emit BOW as position 1 (always nl == 1).
+        let mut r: u64 = BOW as u64;
+        let mut wlen: usize = 1;
+        write_one_slice(&mut rem, (BOW as u64) ^ N_TAG[1]);
+
+        if let Some(s) = sentinel {
+            handle_sentinel::<COUNT_SCRIPTS>(
+                word,
+                s,
+                &mut rem,
+                &mut r,
+                &mut wlen,
+                &mut h,
+                &mut scripts,
+            );
+        } else {
+            let wbytes = word.as_bytes();
+            let mut i = 0usize;
+            while i < wbytes.len() {
+                let b = wbytes[i];
+                let lc: u64;
+                if b < 0x80 {
+                    let lower = b | 0x20;
+                    if lower.wrapping_sub(b'a') < 26 {
+                        if COUNT_SCRIPTS {
+                            lat_count += 1;
+                        }
+                        lc = lower as u64;
+                    } else {
+                        lc = b as u64;
+                    }
+                    i += 1;
+                } else if (b == 0xD0 || b == 0xD1) && i + 1 < wbytes.len() {
+                    let cp = (((b & 0x1F) as u32) << 6) | ((wbytes[i + 1] & 0x3F) as u32);
+                    if cp <= 0x045F {
+                        if COUNT_SCRIPTS {
+                            cyr_count += 1;
+                        }
+                        lc = if cp >= 0x0430 {
+                            cp as u64
+                        } else if cp >= 0x0410 {
+                            (cp + 0x20) as u64
+                        } else {
+                            (cp + 0x50) as u64
+                        };
+                        i += 2;
+                    } else {
+                        i += handle_rare_char::<COUNT_SCRIPTS>(
+                            &word[i..],
+                            &mut rem,
+                            &mut r,
+                            &mut wlen,
+                            &mut h,
+                            &mut scripts,
+                        );
+                        continue;
+                    }
+                } else {
+                    i += handle_rare_char::<COUNT_SCRIPTS>(
+                        &word[i..],
+                        &mut rem,
+                        &mut r,
+                        &mut wlen,
+                        &mut h,
+                        &mut scripts,
+                    );
+                    continue;
+                }
+                feed_1_5_slice(&mut rem, &mut r, &mut wlen, lc);
+                h = fnv_step(h, lc);
+            }
+        }
+        feed_1_5_slice(&mut rem, &mut r, &mut wlen, EOW as u64);
+        write_one_slice(&mut rem, word_unigram_key(h));
+        if has_prev {
+            write_one_slice(&mut rem, word_bigram_key(prev_word, h));
+        }
+        prev_word = h;
+        has_prev = true;
+    }
+
+    if COUNT_SCRIPTS {
+        scripts.latin += lat_count;
+        scripts.cyrillic += cyr_count;
+    }
+    (total_len - rem.len(), scripts)
+}
+
+/// Fixed L1-resident chunk buffer length for the fused 1..=5 pipeline.
+/// Fits comfortably in L1d (8 KB keys + 4 KB tokens = 12 KB) and lets the
+/// word loop hoist the flush check outside the per-character hot loop.
+/// `accumulate_tokens` handles arbitrary slice lengths via its own internal
+/// `i16`-safe chunking (`<= 504` / `508` tokens per sub-chunk).
+pub(crate) const FUSED_BUF_LEN: usize = 1024;
+const FUSED_HEADROOM: usize = 32;
+
+#[cold]
+#[inline(never)]
+fn flush_buf(
+    key_buf: &mut [u64; FUSED_BUF_LEN],
+    written: usize,
+    on_chunk: &mut impl FnMut(&[u64]),
+) {
+    on_chunk(&key_buf[..written]);
+}
+
+/// Cold streaming fallback for unbroken non-sentinel words whose upper-bound
+/// key count exceeds [`FUSED_BUF_LEN`] (> 126 UTF-8 bytes).
+#[cold]
+#[inline(never)]
+fn extract_huge_word_chunked(
+    word: &str,
+    key_buf: &mut [u64; FUSED_BUF_LEN],
+    r: &mut u64,
+    wlen: &mut usize,
+    h: &mut u64,
+    scripts: &mut crate::route::ScriptCounts,
+    on_chunk: &mut impl FnMut(&[u64]),
+) -> Option<usize> {
+    let mut rem: &mut [u64] = &mut key_buf[..];
+    write_one_slice(&mut rem, (BOW as u64) ^ N_TAG[1]);
+    for c in word.chars() {
+        scripts.add(c);
+        if scripts.kana > 0 {
+            return None;
+        }
+        match fast_lower(c) {
+            Some(lc) => {
+                feed_1_5_slice(&mut rem, r, wlen, lc as u64);
+                *h = fnv_step(*h, lc as u64);
+            }
+            None => {
+                for lc in c.to_lowercase() {
+                    feed_1_5_slice(&mut rem, r, wlen, lc as u64);
+                    *h = fnv_step(*h, lc as u64);
+                }
+            }
+        }
+        if rem.len() <= FUSED_HEADROOM {
+            let written = FUSED_BUF_LEN - rem.len();
+            flush_buf(key_buf, written, on_chunk);
+            rem = &mut key_buf[..];
+        }
+    }
+    Some(FUSED_BUF_LEN - rem.len())
+}
+
+/// Streaming L1-buffer key extractor for the default `n_min == 1 && n_max == 5`
+/// window using caller-provided `key_buf` (zero stack `_bzero`, zero heap
+/// allocation).
+///
+/// The flush check is hoisted to once per word so the per-character hot loop
+/// has zero buffer-capacity checks. Short-circuits immediately on Kana
+/// (`Lang::Jpn`). For texts that finish within a single chunk, `on_chunk` is
+/// invoked only when `route` is `Route::Group(_)`.
+fn extract_keys_1_5_chunked(
+    text: &str,
+    key_buf: &mut [u64; FUSED_BUF_LEN],
+    mut on_chunk: impl FnMut(&[u64]),
+) -> crate::route::Route {
+    let mut rem: &mut [u64] = &mut key_buf[..];
+    let mut prev_word: u64 = 0;
+    let mut has_prev = false;
+    let mut scripts = crate::route::ScriptCounts::default();
+    let mut lat_count: usize = 0;
+    let mut cyr_count: usize = 0;
+
+    let bytes = text.as_bytes();
+    let text_len = bytes.len();
+    let mut wi = 0usize;
+
+    while wi < text_len {
+        while wi < text_len {
+            let b = bytes[wi];
+            if b == b' ' || b.wrapping_sub(0x09) <= 4 {
+                wi += 1;
+            } else if matches!(b, 0xC2 | 0xE1 | 0xE2 | 0xE3) {
+                if let Some(step) = non_ascii_ws_len(&text[wi..]) {
+                    wi += step;
+                } else {
+                    break;
+                }
+            } else {
+                break;
+            }
+        }
+        if wi >= text_len {
+            break;
+        }
+        let start = wi;
+        while wi < text_len {
+            let b = bytes[wi];
+            if b == b' ' || b.wrapping_sub(0x09) <= 4 {
+                break;
+            } else if matches!(b, 0xC2 | 0xE1 | 0xE2 | 0xE3) {
+                if non_ascii_ws_len(&text[wi..]).is_some() {
+                    break;
+                }
+                wi += text[wi..].chars().next().unwrap().len_utf8();
+            } else {
+                wi += 1;
+            }
+        }
+
+        let word = &text[start..wi];
+        let word = word.strip_prefix('#').unwrap_or(word);
+        if word.is_empty() {
+            continue;
+        }
+        let sentinel = match classify_word(word) {
+            WordClass::Word => None,
+            WordClass::Url => Some(SENTINEL_URL),
+            WordClass::Email => Some(SENTINEL_EMAIL),
+            WordClass::Mention => Some(SENTINEL_MENTION),
+            WordClass::Num => Some(SENTINEL_NUM),
+        };
+        let mut h: u64 = FNV_OFFSET;
+        let mut r: u64 = BOW as u64;
+        let mut wlen: usize = 1;
+
+        if let Some(s) = sentinel {
+            if rem.len() < 16 {
+                let written = FUSED_BUF_LEN - rem.len();
+                flush_buf(key_buf, written, &mut on_chunk);
+                rem = &mut key_buf[..];
+            }
+            write_one_slice(&mut rem, (BOW as u64) ^ N_TAG[1]);
+            handle_sentinel::<true>(word, s, &mut rem, &mut r, &mut wlen, &mut h, &mut scripts);
+            if scripts.kana > 0 {
+                return crate::route::Route::Direct(spellman_language::Lang::Jpn);
+            }
+        } else {
+            let need = max_keys_1_5(word.len());
+            if need <= FUSED_BUF_LEN {
+                if rem.len() < need {
+                    let written = FUSED_BUF_LEN - rem.len();
+                    flush_buf(key_buf, written, &mut on_chunk);
+                    rem = &mut key_buf[..];
+                }
+                write_one_slice(&mut rem, (BOW as u64) ^ N_TAG[1]);
+                let wbytes = word.as_bytes();
+                let mut i = 0usize;
+                while i < wbytes.len() {
+                    let b = wbytes[i];
+                    let lc: u64;
+                    if b < 0x80 {
+                        let lower = b | 0x20;
+                        if lower.wrapping_sub(b'a') < 26 {
+                            lat_count += 1;
+                            lc = lower as u64;
+                        } else {
+                            lc = b as u64;
+                        }
+                        i += 1;
+                    } else if (b == 0xD0 || b == 0xD1) && i + 1 < wbytes.len() {
+                        let cp = (((b & 0x1F) as u32) << 6) | ((wbytes[i + 1] & 0x3F) as u32);
+                        if cp <= 0x045F {
+                            cyr_count += 1;
+                            lc = if cp >= 0x0430 {
+                                cp as u64
+                            } else if cp >= 0x0410 {
+                                (cp + 0x20) as u64
+                            } else {
+                                (cp + 0x50) as u64
+                            };
+                            i += 2;
+                        } else {
+                            i += handle_rare_char::<true>(
+                                &word[i..],
+                                &mut rem,
+                                &mut r,
+                                &mut wlen,
+                                &mut h,
+                                &mut scripts,
+                            );
+                            if scripts.kana > 0 {
+                                return crate::route::Route::Direct(spellman_language::Lang::Jpn);
+                            }
+                            continue;
+                        }
+                    } else {
+                        i += handle_rare_char::<true>(
+                            &word[i..],
+                            &mut rem,
+                            &mut r,
+                            &mut wlen,
+                            &mut h,
+                            &mut scripts,
+                        );
+                        if scripts.kana > 0 {
+                            return crate::route::Route::Direct(spellman_language::Lang::Jpn);
+                        }
+                        continue;
+                    }
+                    feed_1_5_slice(&mut rem, &mut r, &mut wlen, lc);
+                    h = fnv_step(h, lc);
+                }
+            } else {
+                let written = FUSED_BUF_LEN - rem.len();
+                if written > 0 {
+                    flush_buf(key_buf, written, &mut on_chunk);
+                }
+                let Some(new_written) = extract_huge_word_chunked(
+                    word,
+                    key_buf,
+                    &mut r,
+                    &mut wlen,
+                    &mut h,
+                    &mut scripts,
+                    &mut on_chunk,
+                ) else {
+                    return crate::route::Route::Direct(spellman_language::Lang::Jpn);
+                };
+                rem = &mut key_buf[new_written..];
+            }
+        }
+        feed_1_5_slice(&mut rem, &mut r, &mut wlen, EOW as u64);
+        write_one_slice(&mut rem, word_unigram_key(h));
+        if has_prev {
+            write_one_slice(&mut rem, word_bigram_key(prev_word, h));
+        }
+        prev_word = h;
+        has_prev = true;
+    }
+
+    scripts.latin += lat_count;
+    scripts.cyrillic += cyr_count;
+    let route = scripts.route();
+    let written = FUSED_BUF_LEN - rem.len();
+    if written > 0 && matches!(route, crate::route::Route::Group(_)) {
+        on_chunk(&key_buf[..written]);
+    }
+    route
+}
+
+/// Extract packed n-gram keys from `text`, in encounter order.
 pub fn token_keys(text: &str, cfg: &FeatureConfig) -> Vec<u64> {
-    // ~5 tokens per char (n_max ≤ 5); byte length over-reserves for
-    // multi-byte scripts, which is cheaper than growing.
+    if cfg.n_min == 1 && cfg.n_max == 5 {
+        return SCRATCH.with_borrow_mut(|scratch| {
+            let need = max_keys_1_5(text.len());
+            if scratch.keys.len() < need {
+                scratch.keys.resize(need, 0);
+            }
+            let (n, _) = extract_keys_1_5_impl::<false>(text, &mut scratch.keys[..need]);
+            scratch.keys[..n].to_vec()
+        });
+    }
     let mut keys: Vec<u64> = Vec::with_capacity(text.len() * 3);
     for_each_key(text, cfg, |key| keys.push(key));
     keys
@@ -293,6 +900,16 @@ fn for_each_key_observed<F: FnMut(u64), O: FnMut(char)>(
     text: &str,
     cfg: &FeatureConfig,
     mut f: F,
+    observe: O,
+) {
+    for_each_key_with_kind(text, cfg, |key, _| f(key), observe);
+}
+
+#[inline]
+fn for_each_key_with_kind<F: FnMut(u64, bool), O: FnMut(char)>(
+    text: &str,
+    cfg: &FeatureConfig,
+    mut f: F,
     mut observe: O,
 ) {
     // Clamped to the tag table so the per-key `N_TAG[n]` needs no check.
@@ -306,15 +923,13 @@ fn for_each_key_observed<F: FnMut(u64), O: FnMut(char)>(
     // sequence of retained words.
     let mut prev_word: Option<u64> = None;
 
-    // Runs once per character: always inlined, with a plain range over the
-    // window lengths, so the packer state stays in registers (an outlined
-    // `feed` saved/restored 12 registers per character and stepped a
-    // `Take<Enumerate<Iter>>` through the stack, `nth` call included).
+    // Runs once per character: always inlined, with a specialized unrolled
+    // fast path for the default 1..=5 n-gram window.
     #[inline(always)]
     // The indexed loop is the point: the `enumerate().take().skip()` form
     // clippy suggests is the one that compiled to an outlined `nth` call.
     #[allow(clippy::needless_range_loop)]
-    fn feed<F: FnMut(u64)>(
+    fn feed<F: FnMut(u64, bool)>(
         r: &mut u64,
         len: &mut usize,
         c: u64,
@@ -322,18 +937,36 @@ fn for_each_key_observed<F: FnMut(u64), O: FnMut(char)>(
         n_max: usize,
         f: &mut F,
     ) {
-        *r = (*r << CP_BITS) | (c & CP_MASK);
-        *len += 1;
+        let nr = (*r << CP_BITS) | (c & CP_MASK);
+        *r = nr;
+        let nl = *len + 1;
+        *len = nl;
+        if n_min == 1 && n_max == 5 {
+            f((nr & M1) ^ N_TAG[1], false);
+            if nl >= 2 {
+                f((nr & M2) ^ N_TAG[2], false);
+                if nl >= 3 {
+                    f((nr & M3) ^ N_TAG[3], false);
+                    if nl >= 4 {
+                        f(nr ^ N_TAG[4], false);
+                        if nl >= 5 {
+                            f(nr ^ N_TAG[5], false);
+                        }
+                    }
+                }
+            }
+            return;
+        }
         // Half-open on purpose: `RangeInclusive` carries an exhausted flag
         // that compiled to ~86 instructions of loop control here.
-        for n in n_min..n_max.min(*len) + 1 {
+        for n in n_min..n_max.min(nl) + 1 {
             let window = match n {
-                1 => *r & M1,
-                2 => *r & M2,
-                3 => *r & M3,
-                _ => *r, // 4- and 5-gram windows wrap; window is the full register
+                1 => nr & M1,
+                2 => nr & M2,
+                3 => nr & M3,
+                _ => nr, // 4- and 5-gram windows wrap; window is the full register
             };
-            f(window ^ N_TAG[n]);
+            f(window ^ N_TAG[n], false);
         }
     }
 
@@ -345,12 +978,12 @@ fn for_each_key_observed<F: FnMut(u64), O: FnMut(char)>(
     // char-streaming implementation. The word's codepoints also feed an
     // FNV-1a-64 register in lockstep — the packer and the word hash must
     // see identical codepoints, including case-folding expansions.
-    for word in text.split_whitespace() {
+    for_each_word(text, |word| {
         // Hashtag: strip one '#' and classify the inner word (#красноярск is
         // real Cyrillic evidence; #COVID2020 becomes a Num sentinel).
         let word = word.strip_prefix('#').unwrap_or(word);
         if word.is_empty() {
-            continue;
+            return;
         }
         let sentinel = match classify_word(word) {
             WordClass::Word => None,
@@ -394,14 +1027,14 @@ fn for_each_key_observed<F: FnMut(u64), O: FnMut(char)>(
         // first word). Interleaving keeps this streaming — no word-hash
         // buffer — and makes K-truncation keep a proportional mix of the
         // char and lexical channels in long documents.
-        f(word_unigram_key(h));
+        f(word_unigram_key(h), true);
         if let Some(prev) = prev_word {
-            f(word_bigram_key(prev, h));
+            f(word_bigram_key(prev, h), true);
         }
         prev_word = Some(h);
         r = 0;
         len = 0;
-    }
+    });
 }
 
 /// A token reduced to its signed bucket: `bucket` indexes the folded score
@@ -412,10 +1045,7 @@ pub struct BucketToken {
     pub neg: bool,
 }
 
-/// Extract signed bucket tokens from `text`.
-///
-/// This is the full Rust-side feature pipeline; the Python training pipeline
-/// produces the identical sequence for the same `(text, cfg, hasher, log2_d)`.
+/// Extract signed bucket tokens from `text` for the given `(cfg, hasher, log2_d)`.
 pub fn bucket_tokens(
     text: &str,
     cfg: &FeatureConfig,
@@ -458,59 +1088,213 @@ pub fn for_each_bucket<F: FnMut(u32, bool)>(
     });
 }
 
-thread_local! {
-    /// Per-thread packed-key buffer for the two-pass featurization.
-    static KEYS: std::cell::RefCell<Vec<u64>> = const { std::cell::RefCell::new(Vec::new()) };
+struct Scratch {
+    keys: Vec<u64>,
+    tokens: Vec<u32>,
+    chunk_keys: [u64; FUSED_BUF_LEN],
+    chunk_tokens: [u32; FUSED_BUF_LEN],
 }
 
-/// Append every signed bucket token of `text` to `out` (no truncation):
-/// the row the detectors score, for callers that need the exact token count
-/// before choosing a plan K and that chunk long rows themselves.
+thread_local! {
+    /// Combined per-thread scratch buffers for single-TLS routed featurization.
+    static SCRATCH: std::cell::RefCell<Scratch> = const {
+        std::cell::RefCell::new(Scratch {
+            keys: Vec::new(),
+            tokens: Vec::new(),
+            chunk_keys: [0u64; FUSED_BUF_LEN],
+            chunk_tokens: [0u32; FUSED_BUF_LEN],
+        })
+    };
+}
+
+/// Fused L1-resident chunk pipeline using thread-local fixed buffers
+/// (initialized once per thread, zero per-call `_bzero`, zero heap growth).
+pub(crate) fn with_fused_1_5(
+    text: &str,
+    mut on_chunk: impl FnMut(&[u64], &mut [u32]),
+) -> crate::route::Route {
+    SCRATCH.with_borrow_mut(|scratch| {
+        let tok_buf = &mut scratch.chunk_tokens;
+        extract_keys_1_5_chunked(text, &mut scratch.chunk_keys, |keys| {
+            on_chunk(keys, tok_buf);
+        })
+    })
+}
+
+/// Bit flag set on packed `u32` tokens produced by [`push_packed_tokens_capped`]
+/// when `tag_lexical` is enabled to identify word-unigram and word-bigram keys.
 ///
-/// Two passes over a per-thread key buffer: the packer emits every key (a
-/// shift, a mask and an xor each), then [`crate::hash::FeatureHasher::signed_indices`]
-/// hashes the whole slice in one vectorized loop straight into `out`.
-pub fn push_signed_indices(
+/// Bit 31 holds the hash sign (`neg`), bit 30 holds `LEXICAL_FLAG`, and bits
+/// `0..log2_d` hold the bucket index (valid for `log2_d <= 30`).
+pub const LEXICAL_FLAG: u32 = 1 << 30;
+
+/// Append packed tokens (`bucket | (neg << 31)`) of `text` to `out`, truncated
+/// to the first `max_tokens` tokens when `max_tokens > 0`.
+///
+/// When `tag_lexical` is `true`, lexical-channel tokens (word unigrams and word
+/// bigrams) additionally have [`LEXICAL_FLAG`] set in bit 30.
+#[allow(clippy::too_many_arguments)]
+pub fn push_packed_tokens_capped(
     text: &str,
     cfg: &FeatureConfig,
     hasher: &crate::hash::FeatureHasher,
     log2_d: u32,
-    out: &mut Vec<i32>,
+    level: fearless_simd::Level,
+    max_tokens: usize,
+    tag_lexical: bool,
+    out: &mut Vec<u32>,
 ) {
-    KEYS.with_borrow_mut(|keys| {
+    assert!(
+        !tag_lexical || log2_d <= 30,
+        "LEXICAL_FLAG requires log2_d <= 30 (got {log2_d})"
+    );
+    if !tag_lexical {
+        SCRATCH.with_borrow_mut(|scratch| {
+            let n = fill_keys(text, cfg, &mut scratch.keys);
+            let n = if max_tokens > 0 { n.min(max_tokens) } else { n };
+            let start = out.len();
+            out.resize(start + n, 0);
+            hasher.packed_tokens(&scratch.keys[..n], log2_d, &mut out[start..], level);
+        });
+        return;
+    }
+
+    SCRATCH.with_borrow_mut(|scratch| {
+        let keys = &mut scratch.keys;
         keys.clear();
-        // ~2.7 keys per input byte on the held-out mix.
-        keys.reserve(text.len() * 3);
-        for_each_key(text, cfg, |key| keys.push(key));
+        let cap = if max_tokens > 0 {
+            max_tokens
+        } else {
+            text.len() * 3
+        };
+        keys.reserve(cap);
         let start = out.len();
-        out.resize(start + keys.len(), 0);
-        hasher.signed_indices(keys, log2_d, &mut out[start..]);
+        for_each_key_with_kind(
+            text,
+            cfg,
+            |key, is_lex| {
+                if max_tokens > 0 && keys.len() >= max_tokens {
+                    return;
+                }
+                keys.push(key);
+                out.push(if is_lex { LEXICAL_FLAG } else { 0 });
+            },
+            |_| {},
+        );
+        let n = keys.len();
+        // Temporarily stash flags inside `scratch.tokens`, hash into `out[start..]`,
+        // then OR the flags back.
+        if scratch.tokens.len() < n {
+            scratch.tokens.resize(n, 0);
+        }
+        scratch.tokens[..n].copy_from_slice(&out[start..start + n]);
+        hasher.packed_tokens(&keys[..n], log2_d, &mut out[start..start + n], level);
+        for (tok, &flag) in out[start..start + n].iter_mut().zip(&scratch.tokens[..n]) {
+            *tok |= flag;
+        }
     });
 }
 
-/// [`push_signed_indices`] fused with routing: counts each character's
-/// script during the featurization walk and returns the text's
-/// [`Route`](crate::route::Route) — identical to
-/// [`route`](crate::route::route) over the same text — appending indices to
-/// `out` only when the text goes to a model (`Route::Group`). Saves the
-/// separate routing pass over the text.
-pub fn push_signed_indices_routed(
+/// Append every packed token (`bucket | (neg << 31)`) of `text` to `out`.
+pub fn push_packed_tokens(
     text: &str,
     cfg: &FeatureConfig,
     hasher: &crate::hash::FeatureHasher,
     log2_d: u32,
-    out: &mut Vec<i32>,
-) -> crate::route::Route {
-    let mut scripts = crate::route::ScriptCounts::default();
-    KEYS.with_borrow_mut(|keys| {
+    level: fearless_simd::Level,
+    out: &mut Vec<u32>,
+) {
+    SCRATCH.with_borrow_mut(|scratch| {
+        let n = fill_keys(text, cfg, &mut scratch.keys);
+        let start = out.len();
+        out.resize(start + n, 0);
+        hasher.packed_tokens(&scratch.keys[..n], log2_d, &mut out[start..], level);
+    });
+}
+
+#[inline(always)]
+fn fill_keys(text: &str, cfg: &FeatureConfig, keys: &mut Vec<u64>) -> usize {
+    if cfg.n_min == 1 && cfg.n_max == 5 {
+        let need = max_keys_1_5(text.len());
+        if keys.len() < need {
+            keys.resize(need, 0);
+        }
+        let (n, _) = extract_keys_1_5_impl::<false>(text, &mut keys[..need]);
+        n
+    } else {
+        keys.clear();
+        keys.reserve(text.len() * 3);
+        for_each_key(text, cfg, |key| keys.push(key));
+        keys.len()
+    }
+}
+
+#[inline(always)]
+fn fill_keys_routed(
+    text: &str,
+    cfg: &FeatureConfig,
+    keys: &mut Vec<u64>,
+) -> (usize, crate::route::Route) {
+    if cfg.n_min == 1 && cfg.n_max == 5 {
+        let need = max_keys_1_5(text.len());
+        if keys.len() < need {
+            keys.resize(need, 0);
+        }
+        let (n, scripts) = extract_keys_1_5_impl::<true>(text, &mut keys[..need]);
+        (n, scripts.route())
+    } else {
+        let mut scripts = crate::route::ScriptCounts::default();
         keys.clear();
         keys.reserve(text.len() * 3);
         for_each_key_observed(text, cfg, |key| keys.push(key), |c| scripts.add(c));
-        let route = scripts.route();
+        (keys.len(), scripts.route())
+    }
+}
+
+/// Single-TLS routed featurization: extracts keys and hashes packed tokens in
+/// one thread-local borrow using high-water-mark buffers, then invokes `f`
+/// with `(route, active_tokens)`.
+pub(crate) fn with_routed_tokens<R>(
+    text: &str,
+    cfg: &FeatureConfig,
+    hasher: &crate::hash::FeatureHasher,
+    log2_d: u32,
+    level: fearless_simd::Level,
+    f: impl FnOnce(crate::route::Route, &[u32]) -> R,
+) -> R {
+    SCRATCH.with_borrow_mut(|scratch| {
+        let (n, route) = fill_keys_routed(text, cfg, &mut scratch.keys);
+        if matches!(route, crate::route::Route::Group(_)) {
+            if scratch.tokens.len() < n {
+                scratch.tokens.resize(n, 0);
+            }
+            hasher.packed_tokens(&scratch.keys[..n], log2_d, &mut scratch.tokens[..n], level);
+            f(route, &scratch.tokens[..n])
+        } else {
+            f(route, &[])
+        }
+    })
+}
+
+/// [`push_packed_tokens`] fused with routing: counts each character's script
+/// during the featurization walk and returns the text's
+/// [`Route`](crate::route::Route) — identical to
+/// [`route`](crate::route::route) over the same text — appending tokens to
+/// `out` only when the text goes to the model (`Route::Group`).
+pub fn push_packed_tokens_routed(
+    text: &str,
+    cfg: &FeatureConfig,
+    hasher: &crate::hash::FeatureHasher,
+    log2_d: u32,
+    level: fearless_simd::Level,
+    out: &mut Vec<u32>,
+) -> crate::route::Route {
+    SCRATCH.with_borrow_mut(|scratch| {
+        let (n, route) = fill_keys_routed(text, cfg, &mut scratch.keys);
         if matches!(route, crate::route::Route::Group(_)) {
             let start = out.len();
-            out.resize(start + keys.len(), 0);
-            hasher.signed_indices(keys, log2_d, &mut out[start..]);
+            out.resize(start + n, 0);
+            hasher.packed_tokens(&scratch.keys[..n], log2_d, &mut out[start..], level);
         }
         route
     })
@@ -723,43 +1507,6 @@ mod tests {
     }
 
     #[test]
-    fn push_signed_indices_matches_bucket_tokens() {
-        let cfg = FeatureConfig::default();
-        let log2_d = 17u32;
-        let d = 1i32 << log2_d;
-        // Every hash id: fmix32 rides the vectorized slice hasher, the
-        // others the per-key fallback.
-        for id in crate::hash::HashId::ALL {
-            let hasher = crate::hash::FeatureHasher {
-                id,
-                seed: crate::hash::FeatureHasher::default().seed,
-            };
-            for text in [
-                "Привет @nick http://x.io 2020",
-                "Съешь ещё этих мягких французских булок",
-                "#красноярск да # нет",
-                "",
-            ] {
-                let toks = bucket_tokens(text, &cfg, &hasher, log2_d);
-                let expect: Vec<i32> = toks
-                    .iter()
-                    .map(|t| {
-                        if t.neg {
-                            d + 1 + t.bucket as i32
-                        } else {
-                            t.bucket as i32
-                        }
-                    })
-                    .collect();
-                // Appends after whatever `out` already holds.
-                let mut out = vec![-1];
-                push_signed_indices(text, &cfg, &hasher, log2_d, &mut out);
-                assert_eq!(&out[1..], &expect[..], "mismatch for {text:?} ({id:?})");
-            }
-        }
-    }
-
-    #[test]
     fn word_classification() {
         use WordClass::*;
         // URLs: schemes, www, bare ASCII domains.
@@ -834,9 +1581,10 @@ mod tests {
     fn routed_featurization_matches_route_and_plain_featurization() {
         // The fused walk must route exactly like `route(text)` — including
         // letters inside sentinel words and case-folding expansions — and,
-        // when the text goes to a model, emit exactly push_signed_indices.
+        // when the text goes to a model, emit exactly push_packed_tokens.
         let cfg = FeatureConfig::default();
         let hasher = crate::hash::FeatureHasher::default();
+        let level = fearless_simd::Level::new();
         for text in [
             "Привет, как дела?",
             "@привет hello",
@@ -855,15 +1603,16 @@ mod tests {
             "こんにちは　世界",
             "Hello, Мир! Hola, mundo.",
         ] {
-            let mut routed = Vec::new();
-            let route = push_signed_indices_routed(text, &cfg, &hasher, 17, &mut routed);
+            let mut packed_routed = Vec::new();
+            let route =
+                push_packed_tokens_routed(text, &cfg, &hasher, 17, level, &mut packed_routed);
             assert_eq!(route, crate::route::route(text), "route for {text:?}");
             if matches!(route, crate::route::Route::Group(_)) {
-                let mut plain = Vec::new();
-                push_signed_indices(text, &cfg, &hasher, 17, &mut plain);
-                assert_eq!(routed, plain, "indices for {text:?}");
+                let mut packed_plain = Vec::new();
+                push_packed_tokens(text, &cfg, &hasher, 17, level, &mut packed_plain);
+                assert_eq!(packed_routed, packed_plain, "packed tokens for {text:?}");
             } else {
-                assert!(routed.is_empty(), "no indices for {text:?}");
+                assert!(packed_routed.is_empty(), "no packed tokens for {text:?}");
             }
         }
     }
@@ -873,5 +1622,186 @@ mod tests {
         let cfg = FeatureConfig::default();
         assert!(token_keys("#", &cfg).is_empty());
         assert!(token_keys("# #", &cfg).is_empty());
+    }
+
+    #[test]
+    fn for_each_word_matches_split_whitespace_all_unicode() {
+        let mut buf = [0u8; 4];
+        for cp in 0..=0x10FFFFu32 {
+            let Some(c) = char::from_u32(cp) else {
+                continue;
+            };
+            if c.is_whitespace() {
+                let s = c.encode_utf8(&mut buf);
+                let lead = s.as_bytes()[0];
+                let handled = lead == b' '
+                    || lead.wrapping_sub(0x09) <= 4
+                    || matches!(lead, 0xC2 | 0xE1 | 0xE2 | 0xE3);
+                assert!(
+                    handled,
+                    "whitespace U+{cp:04X} ({c:?}) lead byte {lead:#04x} not handled"
+                );
+            }
+        }
+        for text in [
+            "",
+            "   \t\n\x0B\x0C\r ",
+            "\u{00A0}привет\u{2003}\u{3000}hello\u{1680}мир\u{202F}!",
+            "a\u{0085}b\u{2000}c\u{200A}d\u{2028}e\u{2029}f\u{205F}g",
+            "безпробелов",
+            "  leading and trailing  ",
+            "multiple   \t\n  separators",
+        ] {
+            let mut got = Vec::new();
+            for_each_word(text, |w| got.push(w));
+            let expected: Vec<&str> = text.split_whitespace().collect();
+            assert_eq!(got, expected, "split mismatch for {text:?}");
+        }
+    }
+
+    #[test]
+    fn extract_keys_1_5_matches_generic_reference() {
+        let cfg = FeatureConfig::default();
+        for text in [
+            "",
+            "   \t\n ",
+            "a",
+            "a b c d",
+            "Привет, как дела?",
+            "Съешь ещё этих мягких французских булок, да выпей же чаю.",
+            "The quick brown fox jumps over the lazy dog.",
+            // Extended Cyrillic (Turkic / Permic / Caucasian)
+            "ҚқҢңҮүҰұҺһӘәӨөӐӑӖӗҪҫӲӳӦӧӜӝ ҔҕҤҥҺһ",
+            // Case-folding expansions (Greek ΐ/ΰ, ligature ﬃ, Turkish İ)
+            "ΐ ΰ ﬃ İstanbul İZMİR ß",
+            // Sentinels, hashtags, mixed scripts
+            "https://t.co/xyz https://example.com/привет www.foo.bar test@mail.ru @nick @привет #красноярск #COVID2020 # 2020 3.5.2 т.е.",
+            "東京駅へ行くのが好きですか",
+            "北京是中国的首都 и немного русского",
+            "नमस्ते दुनिया مرحبا بالعالم",
+            "こんにちは\u{3000}世界\u{00A0}Привет",
+        ] {
+            let mut fast_buf = vec![0u64; max_keys_1_5(text.len())];
+            let (n, scripts) = extract_keys_1_5_impl::<true>(text, &mut fast_buf);
+            let mut fast_no_scripts = vec![0u64; max_keys_1_5(text.len())];
+            let (n2, _) = extract_keys_1_5_impl::<false>(text, &mut fast_no_scripts);
+
+            let mut ref_keys = Vec::new();
+            let mut ref_scripts = crate::route::ScriptCounts::default();
+            for_each_key_observed(text, &cfg, |k| ref_keys.push(k), |c| ref_scripts.add(c));
+
+            assert_eq!(n, ref_keys.len(), "key len mismatch for {text:?}");
+            assert_eq!(&fast_buf[..n], &ref_keys[..], "keys mismatch for {text:?}");
+            assert_eq!(
+                n2,
+                ref_keys.len(),
+                "no-scripts key len mismatch for {text:?}"
+            );
+            assert_eq!(
+                &fast_no_scripts[..n2],
+                &ref_keys[..],
+                "no-scripts keys mismatch for {text:?}"
+            );
+            assert_eq!(scripts, ref_scripts, "scripts mismatch for {text:?}");
+        }
+    }
+
+    #[test]
+    fn extract_keys_1_5_chunked_matches_flat() {
+        let long = "Привет, как дела? Это длинный документ для проверки чанков. ".repeat(20);
+        let huge_word = "а".repeat(200);
+        let huge_with_kana = format!("{}あ{}", "а".repeat(100), "б".repeat(100));
+        for text in [
+            "",
+            "   \t\n ",
+            "a",
+            "a b c d",
+            "Привет, как дела?",
+            "Съешь ещё этих мягких французских булок, да выпей же чаю.",
+            "The quick brown fox jumps over the lazy dog.",
+            "ҚқҢңҮүҰұҺһӘәӨөӐӑӖӗҪҫӲӳӦӧӜӝ ҔҕҤҥҺһ",
+            "ΐ ΰ ﬃ İstanbul İZMİR ß",
+            "https://t.co/xyz https://example.com/привет www.foo.bar test@mail.ru @nick @привет #красноярск #COVID2020 # 2020 3.5.2 т.е.",
+            long.as_str(),
+            huge_word.as_str(),
+            huge_with_kana.as_str(),
+            "東京駅へ行くのが好きですか",
+            "北京是中国的首都 и немного русского",
+            "नमस्ते दुनिया مرحبا بالعالم",
+            "12345 !!!",
+        ] {
+            let mut fast_buf = vec![0u64; max_keys_1_5(text.len())];
+            let (n, scripts) = extract_keys_1_5_impl::<true>(text, &mut fast_buf);
+            let expected_route = scripts.route();
+
+            let mut chunked_keys = Vec::new();
+            let mut key_buf = [0u64; FUSED_BUF_LEN];
+            let got_route = extract_keys_1_5_chunked(text, &mut key_buf, |chunk| {
+                chunked_keys.extend_from_slice(chunk);
+            });
+            assert_eq!(got_route, expected_route, "route mismatch for {text:?}");
+            if matches!(expected_route, crate::route::Route::Group(_)) {
+                assert_eq!(
+                    chunked_keys.as_slice(),
+                    &fast_buf[..n],
+                    "chunked keys mismatch for {text:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn push_packed_tokens_capped_matches_and_tags_lexical() {
+        let cfg = FeatureConfig::default();
+        let hasher = crate::hash::FeatureHasher::default();
+        let level = fearless_simd::Level::new();
+        let log2_d = 18u32;
+
+        for text in [
+            "",
+            "ab cd",
+            "Привет, как дела? https://t.co/xyz #красноярск",
+            "Съешь ещё этих мягких французских булок, да выпей же чаю.",
+        ] {
+            let mut full = Vec::new();
+            push_packed_tokens(text, &cfg, &hasher, log2_d, level, &mut full);
+
+            let mut uncapped = Vec::new();
+            push_packed_tokens_capped(text, &cfg, &hasher, log2_d, level, 0, false, &mut uncapped);
+            assert_eq!(uncapped, full, "uncapped mismatch for {text:?}");
+
+            let mut tagged = Vec::new();
+            push_packed_tokens_capped(text, &cfg, &hasher, log2_d, level, 0, true, &mut tagged);
+            assert_eq!(tagged.len(), full.len(), "tagged len mismatch for {text:?}");
+
+            let mut expected_lex = Vec::new();
+            for_each_key_with_kind(text, &cfg, |_, is_lex| expected_lex.push(is_lex), |_| {});
+            for ((&tok, &base), &is_lex) in tagged.iter().zip(&full).zip(&expected_lex) {
+                assert_eq!(tok & !LEXICAL_FLAG, base, "base bits mismatch for {text:?}");
+                assert_eq!(
+                    (tok & LEXICAL_FLAG) != 0,
+                    is_lex,
+                    "lexical flag mismatch for {text:?}"
+                );
+            }
+
+            let cap = 25usize;
+            let mut capped = Vec::new();
+            push_packed_tokens_capped(text, &cfg, &hasher, log2_d, level, cap, false, &mut capped);
+            assert_eq!(capped, &full[..full.len().min(cap)]);
+
+            let mut capped_tagged = Vec::new();
+            push_packed_tokens_capped(
+                text,
+                &cfg,
+                &hasher,
+                log2_d,
+                level,
+                cap,
+                true,
+                &mut capped_tagged,
+            );
+            assert_eq!(capped_tagged, &tagged[..tagged.len().min(cap)]);
+        }
     }
 }

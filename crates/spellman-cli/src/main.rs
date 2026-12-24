@@ -5,8 +5,7 @@
 //!   document by default, one document per line with `--lines`, `und` when
 //!   no supported-script letters are found;
 //! - `eval`   — accuracy + throughput over eval TSV files (`code<TAB>text`);
-//! - `bench`  — probe detections + steady-state timing of the bulk plan
-//!   (add `--single` for the B=1 plan).
+//! - `bench`  — probe detections + single- and multi-thread timing.
 //!
 //! The language inventory is used exclusively through spellman-detector's
 //! re-exports — this crate has no direct `spellman-language` dependency.
@@ -16,34 +15,14 @@ use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
 use std::time::Instant;
 
-use clap::{Args, Parser, Subcommand};
-use spellman_detector::{BulkDetector, Detection, Lang, SingleDetector};
-
-/// Model-backed runtime knobs shared by the subcommands.
-#[derive(Args)]
-struct PlanArgs {
-    /// Per-document token budget K per plan row; longer documents are scored in full (chunk-accumulated).
-    #[arg(long, default_value_t = 1024)]
-    k: usize,
-    /// Batch size; documents are scored in chunks of this many. Larger is
-    /// faster per document (each execute pays a fixed launch cost); 4096 is
-    /// the compiled limit.
-    #[arg(long, default_value_t = 4096)]
-    max_batch: usize,
-}
-
-impl PlanArgs {
-    /// Batch size clamped to something usable.
-    fn batch(&self) -> usize {
-        self.max_batch.max(1)
-    }
-}
+use clap::{Parser, Subcommand};
+use spellman_detector::{Detection, Detector, Lang};
 
 #[derive(Parser)]
 #[command(
     name = "spellman",
     version,
-    about = "Cyrillic-optimized language detection (30 classes, folded fastText-style model, svod JIT)"
+    about = "Cyrillic-optimized language detection (30 classes, folded fastText-style model, SIMD CPU inference)"
 )]
 struct Cli {
     /// Model directory (model.json + model.safetensors), or
@@ -66,27 +45,24 @@ enum Command {
         /// Print JSON records (lang/name/confidence/uncertain) instead of bare codes.
         #[arg(long)]
         json: bool,
-        #[command(flatten)]
-        plan: PlanArgs,
     },
     /// Accuracy + throughput over eval TSV files (`code<TAB>text` per line).
     Eval {
         /// Eval TSV files to score.
         #[arg(required = true)]
         files: Vec<PathBuf>,
-        #[command(flatten)]
-        plan: PlanArgs,
+        /// Run sequentially on one thread instead of across all cores.
+        #[arg(long)]
+        single_thread: bool,
     },
-    /// Probe texts, detections, and steady-state timing of the bulk plan.
+    /// Probe texts, detections, and steady-state single- and multi-thread timing.
     Bench {
-        #[command(flatten)]
-        plan: PlanArgs,
         /// Timed batch repeats.
         #[arg(long, default_value_t = 20)]
         repeats: usize,
-        /// Also time the B=1 single-document plan (2000 documents).
-        #[arg(long)]
-        single: bool,
+        /// Documents per timed batch.
+        #[arg(long, default_value_t = 4096)]
+        batch: usize,
     },
 }
 
@@ -113,13 +89,12 @@ fn main() {
         }
     };
     let result = match &cli.command {
-        Command::Detect { lines, json, plan } => detect(&model_dir, *lines, *json, plan),
-        Command::Eval { files, plan } => eval(&model_dir, files, plan),
-        Command::Bench {
-            plan,
-            repeats,
-            single,
-        } => bench(&model_dir, plan, *repeats, *single),
+        Command::Detect { lines, json } => detect(&model_dir, *lines, *json),
+        Command::Eval {
+            files,
+            single_thread,
+        } => eval(&model_dir, files, *single_thread),
+        Command::Bench { repeats, batch } => bench(&model_dir, *repeats, *batch),
     };
     if let Err(err) = result {
         eprintln!("spellman: {err}");
@@ -147,39 +122,29 @@ fn write_detection(out: &mut impl Write, d: &Detection, json: bool) -> io::Resul
     }
 }
 
-fn detect(
-    model_dir: &Path,
-    lines: bool,
-    json: bool,
-    plan: &PlanArgs,
-) -> Result<(), Box<dyn Error>> {
+fn detect(model_dir: &Path, lines: bool, json: bool) -> Result<(), Box<dyn Error>> {
     let mut input = String::new();
     let mut stdin = io::stdin().lock();
     stdin.read_to_string(&mut input)?;
 
+    let detector = Detector::load(model_dir)?;
     let stdout = io::stdout();
     let mut out = stdout.lock();
 
     if lines {
-        let mut detector = BulkDetector::load(model_dir, plan.k, plan.batch())?;
         let docs: Vec<&str> = input.lines().collect();
-        for chunk in docs.chunks(plan.batch()) {
-            for d in detector.detect_batch(chunk)? {
-                write_detection(&mut out, &d, json)?;
-            }
+        for d in detector.detect_batch_par(&docs) {
+            write_detection(&mut out, &d, json)?;
         }
     } else {
-        // One document: the B = 1 plan. The bulk plan's batch is compiled
-        // in, so a single row there would pay for a whole padded batch.
-        let mut detector = SingleDetector::load(model_dir, plan.k)?;
-        let d = detector.detect(input.trim())?;
+        let d = detector.detect(input.trim());
         write_detection(&mut out, &d, json)?;
     }
     out.flush()?;
     Ok(())
 }
 
-fn eval(model_dir: &Path, files: &[PathBuf], plan: &PlanArgs) -> Result<(), Box<dyn Error>> {
+fn eval(model_dir: &Path, files: &[PathBuf], single_thread: bool) -> Result<(), Box<dyn Error>> {
     let mut rows: Vec<(Lang, String)> = Vec::new();
     let mut skipped = 0usize;
     for path in files {
@@ -209,21 +174,21 @@ fn eval(model_dir: &Path, files: &[PathBuf], plan: &PlanArgs) -> Result<(), Box<
         files.len()
     );
 
-    let mut detector = BulkDetector::load(model_dir, plan.k, plan.batch())?;
+    let detector = Detector::load(model_dir)?;
     let refs: Vec<&str> = rows.iter().map(|(_, t)| t.as_str()).collect();
 
     let t = Instant::now();
-    let mut ok = 0usize;
-    let mut idx = 0usize;
-    for chunk in refs.chunks(plan.batch()) {
-        for d in detector.detect_batch(chunk)? {
-            if d.lang == Some(rows[idx].0) {
-                ok += 1;
-            }
-            idx += 1;
-        }
-    }
+    let preds = if single_thread {
+        detector.detect_batch(&refs)
+    } else {
+        detector.detect_batch_par(&refs)
+    };
     let dt = t.elapsed();
+    let ok = rows
+        .iter()
+        .zip(&preds)
+        .filter(|((gold, _), d)| d.lang == Some(*gold))
+        .count();
     println!(
         "accuracy:   {}/{} ({:.2}%)",
         ok,
@@ -231,8 +196,8 @@ fn eval(model_dir: &Path, files: &[PathBuf], plan: &PlanArgs) -> Result<(), Box<
         100.0 * ok as f64 / rows.len() as f64
     );
     println!(
-        "throughput: {dt:?} total, {:.1} µs/sample",
-        dt.as_micros() as f64 / rows.len() as f64
+        "throughput: {dt:?} total, {:.2} µs/sample",
+        dt.as_nanos() as f64 / rows.len() as f64 / 1000.0
     );
     Ok(())
 }
@@ -248,31 +213,24 @@ const PROBES: [&str; 11] = [
     "El veloz murciélago hindú comía feliz cardillo y kiwi",
     "Portez ce vieux whisky au juge blond qui fume",
     "Victor jagt zwölf Boxkämpfer quer über den großen Sylter Deich",
-    "快速棕色狐狸跳过了懒狗", // cmn — script-routed, never hits the plan
+    "快速棕色狐狸跳过了懒狗", // cmn — script-routed
     "こんにちは世界",         // jpn — script-routed
     "12345 !!!",              // no supported-script letters
 ];
 
-fn bench(
-    model_dir: &Path,
-    plan: &PlanArgs,
-    repeats: usize,
-    single: bool,
-) -> Result<(), Box<dyn Error>> {
-    let batch = plan.batch().max(PROBES.len());
+fn bench(model_dir: &Path, repeats: usize, batch: usize) -> Result<(), Box<dyn Error>> {
+    let batch = batch.max(PROBES.len());
     let t = Instant::now();
-    let mut bulk = BulkDetector::load(model_dir, plan.k, batch)?;
-    let prepare = t.elapsed();
+    let detector = Detector::load(model_dir)?;
+    let load = t.elapsed();
 
-    let results = bulk.detect_batch(&PROBES)?;
-    // Script routing must bypass the plan entirely for the last three
-    // probes: Han → cmn, kana → jpn, no letters → no language.
+    let results = detector.detect_batch(&PROBES);
     assert_eq!(results[8].lang, Some(Lang::Cmn));
     assert_eq!(results[9].lang, Some(Lang::Jpn));
     assert_eq!(results[10].lang, None);
 
-    println!("prepare (load + schedule + codegen): {prepare:?}");
-    println!("probes (k={}, batch={batch}):", plan.k);
+    println!("load: {load:?}");
+    println!("probes:");
     for (text, d) in PROBES.iter().zip(&results) {
         let flag = if d.is_uncertain { "  (uncertain)" } else { "" };
         println!(
@@ -281,40 +239,51 @@ fn bench(
         );
     }
 
-    // Steady state on a full compiled batch (the batch size is baked into
-    // the plan, so a partial batch would measure padding): probes cycled
-    // to `batch` rows, reported per sample.
     let full: Vec<&str> = PROBES.iter().copied().cycle().take(batch).collect();
-    let mut times = Vec::with_capacity(repeats);
+    let per = |d: std::time::Duration| d.as_nanos() as f64 / batch as f64 / 1000.0;
+
+    let mut seq_times = Vec::with_capacity(repeats);
     for _ in 0..repeats {
         let t = Instant::now();
-        bulk.detect_batch(&full)?;
-        times.push(t.elapsed());
+        std::hint::black_box(detector.detect_batch(&full));
+        seq_times.push(t.elapsed());
     }
-    times.sort();
-    let per = |d: std::time::Duration| d.as_nanos() as f64 / batch as f64 / 1000.0;
-    println!("bulk steady state, {repeats} batches of {batch}:");
+    seq_times.sort();
+    println!("batch sequential, {repeats} x {batch}:");
     println!(
         "  min {:?} ({:.2} µs/sample)  median {:?} ({:.2} µs/sample)",
-        times[0],
-        per(times[0]),
-        times[times.len() / 2],
-        per(times[times.len() / 2])
+        seq_times[0],
+        per(seq_times[0]),
+        seq_times[seq_times.len() / 2],
+        per(seq_times[seq_times.len() / 2])
     );
 
-    if single {
-        let mut sd = SingleDetector::load(model_dir, plan.k)?;
-        for text in PROBES.iter().cycle().take(64) {
-            sd.detect(text)?;
-        }
-        let iters = 2000usize;
+    let mut par_times = Vec::with_capacity(repeats);
+    for _ in 0..repeats {
         let t = Instant::now();
-        for i in 0..iters {
-            sd.detect(PROBES[i % PROBES.len()])?;
-        }
-        let ns = t.elapsed().as_nanos() as f64 / iters as f64;
-        println!("single (B=1 plan): {ns:.0} ns/doc over {iters} docs");
+        std::hint::black_box(detector.detect_batch_par(&full));
+        par_times.push(t.elapsed());
     }
+    par_times.sort();
+    println!("batch parallel, {repeats} x {batch}:");
+    println!(
+        "  min {:?} ({:.2} µs/sample)  median {:?} ({:.2} µs/sample)",
+        par_times[0],
+        per(par_times[0]),
+        par_times[par_times.len() / 2],
+        per(par_times[par_times.len() / 2])
+    );
+
+    for text in PROBES.iter().cycle().take(64) {
+        std::hint::black_box(detector.detect(text));
+    }
+    let iters = 2000usize;
+    let t = Instant::now();
+    for i in 0..iters {
+        std::hint::black_box(detector.detect(PROBES[i % PROBES.len()]));
+    }
+    let ns = t.elapsed().as_nanos() as f64 / iters as f64;
+    println!("single: {ns:.0} ns/doc over {iters} docs");
     Ok(())
 }
 

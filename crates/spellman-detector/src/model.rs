@@ -9,22 +9,22 @@
 //!   and `bias` (`[NUM_LANGS]`). The runtime scores the int8 table
 //!   directly: column scales factor out of the token sum
 //!   (`Σ s_c·q = s_c·Σ q`), so it is applied once per document at
-//!   read-out. These are everything the runtime computes with; the unfused
-//!   `E` / `W` are training-side state and are not shipped.
+//!   read-out.
 //!
 //! int8 with per-column scales is the only supported storage: it matched
-//! f16 accuracy on every eval (within ±0.02pp) at half the size and ran
-//! faster on every path measured, so f16, row-scaled int8 and fp8 artifacts
-//! — which could only be scored through a slower dequantized f16 path —
-//! were dropped. They are rejected at load with a re-export hint.
+//! f16 accuracy on every eval (within ±0.02pp) at half the size and runs
+//! fast in SIMD i8→i16→i32 accumulation. Other storage formats are rejected
+//! at load.
 //!
 //! `P` is the algebraic fold of the trained model: scores are
 //! `mean(E[token]) · W`, and because the head is linear this equals
 //! `(1/n) Σ P[token]` — so inference never touches an embedding table.
 
+use std::collections::HashMap;
 use std::fs;
 use std::path::Path;
 
+use safetensors::{Dtype, SafeTensors};
 use serde::{Deserialize, Serialize};
 use snafu::prelude::*;
 
@@ -129,20 +129,20 @@ pub struct ColumnInt8 {
 pub enum ModelError {
     #[snafu(display("io: {source}"))]
     Io { source: std::io::Error },
-    #[snafu(display("state: {source}"))]
-    State {
-        #[snafu(source(from(svod_model::state::Error, Box::new)))]
-        source: Box<svod_model::state::Error>,
+    #[snafu(display("safetensors: {source}"))]
+    Safetensors {
+        source: safetensors::SafeTensorError,
     },
     #[snafu(display("bad metadata: {message}"))]
     Metadata { message: String },
-    #[snafu(display("tensor: {source}"))]
-    Tensor {
-        #[snafu(source(from(svod_tensor::error::Error, Box::new)))]
-        source: Box<svod_tensor::error::Error>,
-    },
     #[snafu(display("missing tensor: {name}"))]
     MissingTensor { name: String },
+    #[snafu(display("dtype mismatch for {name}: expected {expected}, got {actual}"))]
+    DtypeMismatch {
+        name: String,
+        expected: &'static str,
+        actual: String,
+    },
     #[snafu(display(
         "tensor shape mismatch for {name}: expected {expected} elements, got {actual}"
     ))]
@@ -151,6 +151,11 @@ pub enum ModelError {
         expected: usize,
         actual: usize,
     },
+}
+
+#[derive(Deserialize)]
+struct SafetensorsIndex {
+    weight_map: HashMap<String, String>,
 }
 
 impl Model {
@@ -166,26 +171,94 @@ impl Model {
 
     /// Load from a directory containing `model.json` + safetensors weights
     /// (single `model.safetensors` or sharded
-    /// `model-00001-of-0000N.safetensors` + index).
-    ///
-    /// Weights are placed on the **default device at load time** — call
-    /// `svod_tensor::set_default_device` first if the model should live on a
-    /// GPU. The JIT table is built from it via
-    /// [`crate::jit::SpellmanModel::from_model`].
+    /// `model.safetensors.index.json` + shards).
     pub fn load(dir: &Path) -> Result<Model, ModelError> {
         let metadata = read_metadata(dir)?;
-        let sd = svod_model::state::load_safetensors_dir(dir).context(StateSnafu)?;
-        Self::from_state_dict(&sd, metadata)
+        Self::validate(&metadata)?;
+        let single_path = dir.join("model.safetensors");
+        if single_path.exists() {
+            let bytes = fs::read(&single_path).context(IoSnafu)?;
+            return Self::from_safetensors_bytes(metadata, &bytes);
+        }
+        let index_path = dir.join("model.safetensors.index.json");
+        if index_path.exists() {
+            let index: SafetensorsIndex = serde_json::from_str(
+                &fs::read_to_string(&index_path).context(IoSnafu)?,
+            )
+            .map_err(|e| ModelError::Metadata {
+                message: format!("{index_path:?}: {e}"),
+            })?;
+            let mut shard_bytes: HashMap<String, Vec<u8>> = HashMap::new();
+            for tensor_name in ["P", "scales", "bias"] {
+                let shard =
+                    index
+                        .weight_map
+                        .get(tensor_name)
+                        .ok_or_else(|| ModelError::MissingTensor {
+                            name: tensor_name.to_owned(),
+                        })?;
+                if !shard_bytes.contains_key(shard) {
+                    let bytes = fs::read(dir.join(shard)).context(IoSnafu)?;
+                    shard_bytes.insert(shard.clone(), bytes);
+                }
+            }
+            // Deserialize each unique shard once while borrowing from `shard_bytes`.
+            let mut shards: HashMap<&str, SafeTensors<'_>> = HashMap::new();
+            for (name, bytes) in &shard_bytes {
+                let st = SafeTensors::deserialize(bytes).context(SafetensorsSnafu)?;
+                shards.insert(name.as_str(), st);
+            }
+            let lookup = |name: &str| -> Result<safetensors::tensor::TensorView<'_>, ModelError> {
+                let shard =
+                    index
+                        .weight_map
+                        .get(name)
+                        .ok_or_else(|| ModelError::MissingTensor {
+                            name: name.to_owned(),
+                        })?;
+                shards[shard.as_str()]
+                    .tensor(name)
+                    .map_err(|_| ModelError::MissingTensor {
+                        name: name.to_owned(),
+                    })
+            };
+            let p_view = lookup("P")?;
+            let scales_view = lookup("scales")?;
+            let bias_view = lookup("bias")?;
+            return Self::from_views(metadata, p_view, scales_view, bias_view);
+        }
+        let bytes = fs::read(&single_path).context(IoSnafu)?;
+        Self::from_safetensors_bytes(metadata, &bytes)
     }
 
-    /// Build the host-side (CPU fast path) model from a preloaded state dict.
-    pub fn from_state_dict(
-        sd: &svod_model::state::StateDict,
+    /// Load a model from `model.json` metadata and raw `model.safetensors`
+    /// bytes (useful for embedded or in-memory models).
+    pub fn from_safetensors_bytes(
         metadata: ModelMetadata,
+        bytes: &[u8],
     ) -> Result<Model, ModelError> {
         Self::validate(&metadata)?;
-        let table = read_table(sd, metadata.log2_d)?;
-        let bias = read_cast_f32(sd, "bias")?;
+        let st = SafeTensors::deserialize(bytes).context(SafetensorsSnafu)?;
+        let p_view = st.tensor("P").map_err(|_| ModelError::MissingTensor {
+            name: "P".to_owned(),
+        })?;
+        let scales_view = st.tensor("scales").map_err(|_| ModelError::MissingTensor {
+            name: "scales".to_owned(),
+        })?;
+        let bias_view = st.tensor("bias").map_err(|_| ModelError::MissingTensor {
+            name: "bias".to_owned(),
+        })?;
+        Self::from_views(metadata, p_view, scales_view, bias_view)
+    }
+
+    fn from_views(
+        metadata: ModelMetadata,
+        p_view: safetensors::tensor::TensorView<'_>,
+        scales_view: safetensors::tensor::TensorView<'_>,
+        bias_view: safetensors::tensor::TensorView<'_>,
+    ) -> Result<Model, ModelError> {
+        let table = read_table(p_view, scales_view, metadata.log2_d)?;
+        let bias = read_cast_f32("bias", bias_view)?;
         if bias.len() != NUM_LANGS {
             return Err(ModelError::ShapeMismatch {
                 name: "bias".into(),
@@ -225,7 +298,7 @@ impl Model {
         if metadata.version != 3 {
             return Err(ModelError::Metadata {
                 message: format!(
-                    "unsupported version: {} (this runtime speaks version 3, the \
+                    "unsupported version: {} (this runtime requires version 3: \
                      canonicalizing + lexical feature space)",
                     metadata.version
                 ),
@@ -233,15 +306,12 @@ impl Model {
         }
         if !metadata.canonicalize {
             return Err(ModelError::Metadata {
-                message: "model predates token-class canonicalization; retrain with the \
-                          current train/ pipeline"
-                    .into(),
+                message: "model predates token-class canonicalization (version 3 required)".into(),
             });
         }
         if !metadata.lexical {
             return Err(ModelError::Metadata {
-                message: "model predates the lexical word-ngram channel; retrain with the \
-                          current train/ pipeline"
+                message: "model predates the lexical word-ngram channel (version 3 required)"
                     .into(),
             });
         }
@@ -266,9 +336,8 @@ impl Model {
         {
             return Err(ModelError::Metadata {
                 message: format!(
-                    "unsupported weight storage {}/{}: this runtime scores int8 with \
-                     per-column scales (int8-col); convert the artifact with \
-                     `spellman-train quantize --model <dir> --out <dir>`",
+                    "unsupported weight storage {}/{}: this runtime requires int8 \
+                     with per-column scales (int8/column)",
                     metadata.quant.dtype, metadata.quant.scheme
                 ),
             });
@@ -277,12 +346,48 @@ impl Model {
     }
 }
 
+/// Convert an IEEE-754 binary16 bit pattern to f32 (handles normals,
+/// subnormals, signed zeros, infinities, and NaNs).
+fn f16_to_f32(bits: u16) -> f32 {
+    let sign = u32::from(bits >> 15) << 31;
+    let exp = u32::from((bits >> 10) & 0x1f);
+    let mant = u32::from(bits & 0x03ff);
+
+    let out_bits = if exp == 0 {
+        if mant == 0 {
+            sign
+        } else {
+            // Subnormal: normalize so leading 1 shifts to bit 10.
+            let mut m = mant;
+            let mut e = 1i32;
+            while (m & 0x0400) == 0 {
+                m <<= 1;
+                e -= 1;
+            }
+            m &= 0x03ff;
+            let f32_exp = (e + (127 - 15)) as u32;
+            sign | (f32_exp << 23) | (m << 13)
+        }
+    } else if exp == 0x1f {
+        // Inf or NaN.
+        sign | 0x7f80_0000 | (mant << 13)
+    } else {
+        // Normal.
+        sign | ((exp + (127 - 15)) << 23) | (mant << 13)
+    };
+    f32::from_bits(out_bits)
+}
+
 /// Read the stored int8 table and its per-column scales, checking both
-/// shapes. The padding row `D` is part of the contract (all-zero) and is
-/// enforced here whatever the export wrote.
-fn read_table(sd: &svod_model::state::StateDict, log2_d: u32) -> Result<ColumnInt8, ModelError> {
+/// dtypes and shapes. The padding row `D` is part of the contract
+/// (all-zero) and is enforced here whatever the export wrote.
+fn read_table(
+    p_view: safetensors::tensor::TensorView<'_>,
+    scales_view: safetensors::tensor::TensorView<'_>,
+    log2_d: u32,
+) -> Result<ColumnInt8, ModelError> {
     let d = 1usize << log2_d;
-    let mut q = read_i8(sd, "P")?;
+    let mut q = read_i8("P", p_view)?;
     if q.len() != (d + 1) * NUM_LANGS {
         return Err(ModelError::ShapeMismatch {
             name: "P".into(),
@@ -291,7 +396,7 @@ fn read_table(sd: &svod_model::state::StateDict, log2_d: u32) -> Result<ColumnIn
         });
     }
     q[d * NUM_LANGS..].fill(0);
-    let scales = read_cast_f32(sd, "scales")?;
+    let scales = read_cast_f32("scales", scales_view)?;
     if scales.len() != NUM_LANGS {
         return Err(ModelError::ShapeMismatch {
             name: "scales".into(),
@@ -303,30 +408,50 @@ fn read_table(sd: &svod_model::state::StateDict, log2_d: u32) -> Result<ColumnIn
 }
 
 /// Read a tensor as host f32 values (`bias` and `scales`; f16 and f32
-/// storage are both legal on the cast lattice). The cast must happen before
-/// `realize()` — casting a realized tensor yields a lazy child with no
-/// buffer.
-fn read_cast_f32(sd: &svod_model::state::StateDict, name: &str) -> Result<Vec<f32>, ModelError> {
-    let tensor = sd
-        .get(name)
-        .cloned()
-        .ok_or_else(|| ModelError::MissingTensor {
+/// storage are both supported).
+fn read_cast_f32(
+    name: &str,
+    view: safetensors::tensor::TensorView<'_>,
+) -> Result<Vec<f32>, ModelError> {
+    match view.dtype() {
+        Dtype::F32 => {
+            let (chunks, rem) = view.data().as_chunks::<4>();
+            if !rem.is_empty() {
+                return Err(ModelError::Metadata {
+                    message: format!("tensor {name} byte length not a multiple of 4"),
+                });
+            }
+            Ok(chunks.iter().map(|&b| f32::from_le_bytes(b)).collect())
+        }
+        Dtype::F16 => {
+            let (chunks, rem) = view.data().as_chunks::<2>();
+            if !rem.is_empty() {
+                return Err(ModelError::Metadata {
+                    message: format!("tensor {name} byte length not a multiple of 2"),
+                });
+            }
+            Ok(chunks
+                .iter()
+                .map(|&b| f16_to_f32(u16::from_le_bytes(b)))
+                .collect())
+        }
+        other => Err(ModelError::DtypeMismatch {
             name: name.to_owned(),
-        })?;
-    let cast = tensor.cast(svod_dtype::DType::Float32);
-    cast.realize().context(TensorSnafu)?;
-    cast.as_vec::<f32>().context(TensorSnafu)
+            expected: "F32 or F16",
+            actual: format!("{other:?}"),
+        }),
+    }
 }
 
-fn read_i8(sd: &svod_model::state::StateDict, name: &str) -> Result<Vec<i8>, ModelError> {
-    let tensor = sd
-        .get(name)
-        .cloned()
-        .ok_or_else(|| ModelError::MissingTensor {
+fn read_i8(name: &str, view: safetensors::tensor::TensorView<'_>) -> Result<Vec<i8>, ModelError> {
+    if view.dtype() != Dtype::I8 {
+        return Err(ModelError::DtypeMismatch {
             name: name.to_owned(),
-        })?;
-    tensor.realize().context(TensorSnafu)?;
-    tensor.as_vec::<i8>().context(TensorSnafu)
+            expected: "I8",
+            actual: format!("{:?}", view.dtype()),
+        });
+    }
+    Ok(bytemuck::cast_slice::<u8, i8>(view.data()).to_vec())
 }
 
 /// Read and validate `model.json` from a model directory.
@@ -504,10 +629,7 @@ mod tests {
                 };
             });
             let err = Model::load(tmp.path()).unwrap_err().to_string();
-            assert!(
-                err.contains("spellman-train quantize"),
-                "{dtype}/{scheme}: {err}"
-            );
+            assert!(err.contains("int8/column"), "{dtype}/{scheme}: {err}");
         }
         let tmp = tempfile::tempdir().unwrap();
         test_support::write_test_model(tmp.path());
@@ -518,6 +640,76 @@ mod tests {
         std::fs::write(&meta_path, json.to_string()).unwrap();
         let err = Model::load(tmp.path()).unwrap_err().to_string();
         assert!(err.contains("float16/none"), "no quant block: {err}");
+    }
+
+    #[test]
+    fn loads_from_safetensors_bytes_and_f16_params() {
+        let tmp = tempfile::tempdir().unwrap();
+        test_support::write_test_model(tmp.path());
+        let meta = read_metadata(tmp.path()).unwrap();
+        let bytes = std::fs::read(tmp.path().join("model.safetensors")).unwrap();
+        let model = Model::from_safetensors_bytes(meta.clone(), &bytes).unwrap();
+        assert_eq!(model.table.q[0], 127);
+        assert_eq!(model.table.q[21], -127);
+
+        // Also verify F16 scales/bias decoding: 1.0_f16 = 0x3C00, -0.5_f16 = 0xB800.
+        let d = 1usize << meta.log2_d;
+        let q = vec![0i8; (d + 1) * NUM_LANGS];
+        let scales_f16 = vec![0x3C00u16; NUM_LANGS];
+        let bias_f16 = vec![0xB800u16; NUM_LANGS];
+        let st_bytes = safetensors::serialize(
+            vec![
+                (
+                    "P",
+                    safetensors::tensor::TensorView::new(
+                        safetensors::Dtype::I8,
+                        vec![d + 1, NUM_LANGS],
+                        bytemuck::cast_slice(&q),
+                    )
+                    .unwrap(),
+                ),
+                (
+                    "scales",
+                    safetensors::tensor::TensorView::new(
+                        safetensors::Dtype::F16,
+                        vec![NUM_LANGS],
+                        bytemuck::cast_slice(&scales_f16),
+                    )
+                    .unwrap(),
+                ),
+                (
+                    "bias",
+                    safetensors::tensor::TensorView::new(
+                        safetensors::Dtype::F16,
+                        vec![NUM_LANGS],
+                        bytemuck::cast_slice(&bias_f16),
+                    )
+                    .unwrap(),
+                ),
+            ],
+            None,
+        )
+        .unwrap();
+        let model = Model::from_safetensors_bytes(meta, &st_bytes).unwrap();
+        assert_eq!(model.table.scales[0], 1.0);
+        assert_eq!(model.bias[0], -0.5);
+    }
+
+    #[test]
+    fn f16_to_f32_edge_cases() {
+        assert_eq!(f16_to_f32(0x0000).to_bits(), 0.0f32.to_bits());
+        assert_eq!(f16_to_f32(0x8000).to_bits(), (-0.0f32).to_bits());
+        assert_eq!(f16_to_f32(0x3C00), 1.0);
+        assert_eq!(f16_to_f32(0xC000), -2.0);
+        assert_eq!(f16_to_f32(0x7C00), f32::INFINITY);
+        assert_eq!(f16_to_f32(0xFC00), f32::NEG_INFINITY);
+        assert!(f16_to_f32(0x7E00).is_nan());
+        // Smallest positive subnormal: 2^-24
+        assert_eq!(f16_to_f32(0x0001), 2.0f32.powi(-24));
+        // Largest subnormal: (1023/1024) * 2^-14
+        assert_eq!(f16_to_f32(0x03FF), (1023.0 / 1024.0) * 2.0f32.powi(-14));
+        // Smallest normal: 2^-14
+        assert_eq!(f16_to_f32(0x0400), 2.0f32.powi(-14));
     }
 
     #[test]
