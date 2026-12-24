@@ -18,7 +18,7 @@ use std::collections::HashMap;
 use std::fs;
 use std::path::PathBuf;
 
-use spellman_detector::{Detector, Lang};
+use spellman_detector::{Detection, Detector, Lang};
 
 struct Args {
     model: PathBuf,
@@ -124,11 +124,38 @@ fn fragments(rows: &[(Lang, String)], n: usize) -> Vec<(Lang, String)> {
     out
 }
 
+/// Score `texts` across available CPU cores using `std::thread::scope`.
+fn detect_parallel(detector: &Detector, texts: &[&str]) -> Vec<Detection> {
+    let n = texts.len();
+    if n < 64 {
+        return detector.detect_batch(texts);
+    }
+    let threads = std::thread::available_parallelism()
+        .map(|v| v.get())
+        .unwrap_or(1)
+        .min(n);
+    if threads <= 1 {
+        return detector.detect_batch(texts);
+    }
+    let chunk_len = n.div_ceil(threads);
+    let mut out = Vec::with_capacity(n);
+    std::thread::scope(|s| {
+        let handles: Vec<_> = texts
+            .chunks(chunk_len)
+            .map(|chunk| s.spawn(|| detector.detect_batch(chunk)))
+            .collect();
+        for h in handles {
+            out.extend(h.join().expect("worker thread panicked"));
+        }
+    });
+    out
+}
+
 /// Batch-detect `items` and tally per-gold-language accuracy.
 fn tally_fragments(detector: &Detector, items: &[(Lang, String)]) -> Tally {
     let mut tally = Tally::default();
     let texts: Vec<&str> = items.iter().map(|(_, t)| t.as_str()).collect();
-    for ((gold, _), det) in items.iter().zip(detector.detect_batch_par(&texts)) {
+    for ((gold, _), det) in items.iter().zip(detect_parallel(detector, &texts)) {
         tally.record(*gold, det.lang == Some(*gold));
     }
     tally
@@ -163,7 +190,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     // gold -> capped list of (pred, conf, uncertain, text)
     let mut errors: HashMap<Lang, Vec<(Lang, f32, bool, String)>> = HashMap::new();
     let texts: Vec<&str> = rows.iter().map(|(_, t)| t.as_str()).collect();
-    for ((gold, text), det) in rows.iter().zip(detector.detect_batch_par(&texts)) {
+    for ((gold, text), det) in rows.iter().zip(detect_parallel(&detector, &texts)) {
         let bucket = match text.chars().count() {
             0..=20 => 0,
             21..=100 => 1,

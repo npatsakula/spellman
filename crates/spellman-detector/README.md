@@ -19,13 +19,22 @@ let detector = Detector::from_hub()?;
 // One document of any length.
 let d = detector.detect("Съешь ещё этих мягких французских булок");
 
-// Sequential or parallel batches.
+// Sequential batch (`&Detector` is `Send + Sync` — share it across threads
+// or `rayon::par_iter` for parallel scoring with zero penalty).
 let seq = detector.detect_batch(&["Привет", "Hello"]);
-let par = detector.detect_batch_par(&["Привет", "Hello"]);
 ```
 
 The language inventory is re-exported — always use `spellman_detector::Lang`
 rather than a separate `spellman-language` dependency.
+
+### Optional features
+
+The `hub` feature (Hugging Face Hub downloads via `hf-hub`/`ureq`) is enabled
+by default. For a minimal, zero-network build, disable defaults:
+
+```toml
+spellman-detector = { version = "0.2", default-features = false }
+```
 
 Full design and benchmarks: the
 [spellman repository](https://github.com/npatsakula/spellman).

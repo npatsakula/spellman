@@ -6,9 +6,9 @@ use std::time::Instant;
 
 use fearless_simd::Level;
 use rayon::prelude::*;
+use spellman_detector::NUM_LANGS;
 use spellman_detector::features::{FeatureConfig, LEXICAL_FLAG};
 use spellman_detector::hash::FeatureHasher;
-use spellman_language::NUM_LANGS;
 
 use crate::data::Ragged;
 use crate::rng::Rng;

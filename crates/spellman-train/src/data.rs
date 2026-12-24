@@ -2,6 +2,7 @@
 //! retention, 2-pass per-language capping, and parallel featurization.
 
 use std::collections::{HashMap, HashSet};
+use std::fmt;
 use std::fs::{self, File};
 use std::io::{BufRead, BufReader};
 use std::path::{Path, PathBuf};
@@ -13,10 +14,9 @@ use parquet::arrow::ProjectionMask;
 use parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder;
 use rayon::prelude::*;
 use serde::Deserialize;
-use snafu::prelude::*;
 use spellman_detector::features::{FeatureConfig, push_packed_tokens_capped, token_keys};
 use spellman_detector::hash::FeatureHasher;
-use spellman_language::{Lang, NUM_LANGS};
+use spellman_detector::{Lang, NUM_LANGS};
 
 use crate::rng::Rng;
 
@@ -28,42 +28,121 @@ const STREAM_CHUNK: usize = 65_536;
 /// language codes.
 const INVALID_LANG: u8 = u8::MAX;
 
-#[derive(Debug, snafu::Snafu)]
+#[derive(Debug)]
 pub enum DataError {
-    #[snafu(display("io ({path}): {source}", path = path.display()))]
     Io {
         path: PathBuf,
         source: std::io::Error,
     },
-    #[snafu(display("parquet ({path}): {source}", path = path.display()))]
     Parquet {
         path: PathBuf,
         source: parquet::errors::ParquetError,
     },
-    #[snafu(display("arrow ({path}): {source}", path = path.display()))]
     Arrow {
         path: PathBuf,
         source: arrow_schema::ArrowError,
     },
-    #[snafu(display("json ({path}): {source}", path = path.display()))]
     Json {
         path: PathBuf,
         source: serde_json::Error,
     },
-    #[snafu(display("missing column `{column}` in {path}", path = path.display()))]
-    MissingColumn { path: PathBuf, column: &'static str },
-    #[snafu(display("column `{column}` in {path} has unsupported type {dtype:?}", path = path.display()))]
+    MissingColumn {
+        path: PathBuf,
+        column: &'static str,
+    },
     UnsupportedColumnType {
         path: PathBuf,
         column: &'static str,
         dtype: DataType,
     },
-    #[snafu(display("unsupported file extension: {path}", path = path.display()))]
-    UnsupportedFormat { path: PathBuf },
-    #[snafu(display("no files found for split `{split}` under {dir}", dir = dir.display()))]
-    MissingSplit { dir: PathBuf, split: String },
-    #[snafu(display("empty dataset: {context}"))]
-    Empty { context: String },
+    UnsupportedFormat {
+        path: PathBuf,
+    },
+    MissingSplit {
+        dir: PathBuf,
+        split: String,
+    },
+    Empty {
+        context: String,
+    },
+}
+
+impl fmt::Display for DataError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            DataError::Io { path, source } => write!(f, "io ({}): {source}", path.display()),
+            DataError::Parquet { path, source } => {
+                write!(f, "parquet ({}): {source}", path.display())
+            }
+            DataError::Arrow { path, source } => write!(f, "arrow ({}): {source}", path.display()),
+            DataError::Json { path, source } => write!(f, "json ({}): {source}", path.display()),
+            DataError::MissingColumn { path, column } => {
+                write!(f, "missing column `{column}` in {}", path.display())
+            }
+            DataError::UnsupportedColumnType {
+                path,
+                column,
+                dtype,
+            } => write!(
+                f,
+                "column `{column}` in {} has unsupported type {dtype:?}",
+                path.display()
+            ),
+            DataError::UnsupportedFormat { path } => {
+                write!(f, "unsupported file extension: {}", path.display())
+            }
+            DataError::MissingSplit { dir, split } => {
+                write!(
+                    f,
+                    "no files found for split `{split}` under {}",
+                    dir.display()
+                )
+            }
+            DataError::Empty { context } => write!(f, "empty dataset: {context}"),
+        }
+    }
+}
+
+impl std::error::Error for DataError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            DataError::Io { source, .. } => Some(source),
+            DataError::Parquet { source, .. } => Some(source),
+            DataError::Arrow { source, .. } => Some(source),
+            DataError::Json { source, .. } => Some(source),
+            _ => None,
+        }
+    }
+}
+
+impl DataError {
+    fn io(path: &Path, source: std::io::Error) -> Self {
+        DataError::Io {
+            path: path.to_path_buf(),
+            source,
+        }
+    }
+
+    fn parquet(path: &Path, source: parquet::errors::ParquetError) -> Self {
+        DataError::Parquet {
+            path: path.to_path_buf(),
+            source,
+        }
+    }
+
+    fn arrow(path: &Path, source: arrow_schema::ArrowError) -> Self {
+        DataError::Arrow {
+            path: path.to_path_buf(),
+            source,
+        }
+    }
+
+    fn json(path: &Path, source: serde_json::Error) -> Self {
+        DataError::Json {
+            path: path.to_path_buf(),
+            source,
+        }
+    }
 }
 
 /// Flat ragged representation of featurized training/validation/test rows.
@@ -178,8 +257,8 @@ pub fn expand_paths(paths: &[PathBuf]) -> Result<Vec<PathBuf>, DataError> {
     for path in paths {
         if path.is_dir() {
             let mut entries = Vec::new();
-            for entry in fs::read_dir(path).context(IoSnafu { path })? {
-                let p = entry.context(IoSnafu { path })?.path();
+            for entry in fs::read_dir(path).map_err(|e| DataError::io(path, e))? {
+                let p = entry.map_err(|e| DataError::io(path, e))?.path();
                 if p.is_file() && detect_format(&p).is_ok() {
                     entries.push(p);
                 }
@@ -204,8 +283,8 @@ pub fn discover_split_files(data_dir: &Path, split: &str) -> Result<Vec<PathBuf>
             continue;
         }
         let mut shards = Vec::new();
-        for entry in fs::read_dir(&dir).context(IoSnafu { path: &dir })? {
-            let p = entry.context(IoSnafu { path: &dir })?.path();
+        for entry in fs::read_dir(&dir).map_err(|e| DataError::io(&dir, e))? {
+            let p = entry.map_err(|e| DataError::io(&dir, e))?.path();
             if p.is_file()
                 && let Some(name) = p.file_name().and_then(|n| n.to_str())
                 && name.starts_with(&prefix)
@@ -359,18 +438,18 @@ fn scan_labels(files: &[PathBuf]) -> Result<(Vec<u8>, usize), DataError> {
     for path in files {
         match detect_format(path)? {
             FileFormat::Parquet => {
-                let file = File::open(path).context(IoSnafu { path })?;
+                let file = File::open(path).map_err(|e| DataError::io(path, e))?;
                 let builder = ParquetRecordBatchReaderBuilder::try_new(file)
-                    .context(ParquetSnafu { path })?;
+                    .map_err(|e| DataError::parquet(path, e))?;
                 let lang_root = parquet_root_col(&builder, path, "lang")?;
                 let mask = ProjectionMask::roots(builder.parquet_schema(), [lang_root]);
                 let reader = builder
                     .with_projection(mask)
                     .with_batch_size(STREAM_CHUNK)
                     .build()
-                    .context(ParquetSnafu { path })?;
+                    .map_err(|e| DataError::parquet(path, e))?;
                 for batch in reader {
-                    let batch = batch.context(ArrowSnafu { path })?;
+                    let batch = batch.map_err(|e| DataError::arrow(path, e))?;
                     let lang_idx = arrow_col_index(&batch, path, "lang")?;
                     let lang_col = batch.column(lang_idx);
                     validate_string_col(lang_col.as_ref(), path, "lang")?;
@@ -387,12 +466,16 @@ fn scan_labels(files: &[PathBuf]) -> Result<(Vec<u8>, usize), DataError> {
                 }
             }
             FileFormat::Jsonl => {
-                let file = File::open(path).context(IoSnafu { path })?;
+                let file = File::open(path).map_err(|e| DataError::io(path, e))?;
                 let mut reader = BufReader::with_capacity(1 << 20, file);
                 let mut line = String::new();
                 loop {
                     line.clear();
-                    if reader.read_line(&mut line).context(IoSnafu { path })? == 0 {
+                    if reader
+                        .read_line(&mut line)
+                        .map_err(|e| DataError::io(path, e))?
+                        == 0
+                    {
                         break;
                     }
                     let trimmed = line.trim();
@@ -400,7 +483,7 @@ fn scan_labels(files: &[PathBuf]) -> Result<(Vec<u8>, usize), DataError> {
                         continue;
                     }
                     let row: JsonlLang<'_> =
-                        serde_json::from_str(trimmed).context(JsonSnafu { path })?;
+                        serde_json::from_str(trimmed).map_err(|e| DataError::json(path, e))?;
                     match lang_to_idx(row.lang) {
                         Some(id) => labels.push(id),
                         None => {
@@ -411,12 +494,16 @@ fn scan_labels(files: &[PathBuf]) -> Result<(Vec<u8>, usize), DataError> {
                 }
             }
             FileFormat::Tsv => {
-                let file = File::open(path).context(IoSnafu { path })?;
+                let file = File::open(path).map_err(|e| DataError::io(path, e))?;
                 let mut reader = BufReader::with_capacity(1 << 20, file);
                 let mut line = String::new();
                 loop {
                     line.clear();
-                    if reader.read_line(&mut line).context(IoSnafu { path })? == 0 {
+                    if reader
+                        .read_line(&mut line)
+                        .map_err(|e| DataError::io(path, e))?
+                        == 0
+                    {
                         break;
                     }
                     let trimmed = line.trim_end_matches(['\n', '\r']);
@@ -465,9 +552,9 @@ fn stream_rows(
     for path in files {
         match detect_format(path)? {
             FileFormat::Parquet => {
-                let file = File::open(path).context(IoSnafu { path })?;
+                let file = File::open(path).map_err(|e| DataError::io(path, e))?;
                 let builder = ParquetRecordBatchReaderBuilder::try_new(file)
-                    .context(ParquetSnafu { path })?;
+                    .map_err(|e| DataError::parquet(path, e))?;
                 let lang_root = parquet_root_col(&builder, path, "lang")?;
                 let text_root = parquet_root_col(&builder, path, "text")?;
                 let mask = ProjectionMask::roots(builder.parquet_schema(), [lang_root, text_root]);
@@ -475,9 +562,9 @@ fn stream_rows(
                     .with_projection(mask)
                     .with_batch_size(STREAM_CHUNK)
                     .build()
-                    .context(ParquetSnafu { path })?;
+                    .map_err(|e| DataError::parquet(path, e))?;
                 for batch in reader {
-                    let batch = batch.context(ArrowSnafu { path })?;
+                    let batch = batch.map_err(|e| DataError::arrow(path, e))?;
                     let lang_col = batch.column(arrow_col_index(&batch, path, "lang")?);
                     let text_col = batch.column(arrow_col_index(&batch, path, "text")?);
                     validate_string_col(lang_col.as_ref(), path, "lang")?;
@@ -499,12 +586,16 @@ fn stream_rows(
                 }
             }
             FileFormat::Jsonl => {
-                let file = File::open(path).context(IoSnafu { path })?;
+                let file = File::open(path).map_err(|e| DataError::io(path, e))?;
                 let mut reader = BufReader::with_capacity(1 << 20, file);
                 let mut line = String::new();
                 loop {
                     line.clear();
-                    if reader.read_line(&mut line).context(IoSnafu { path })? == 0 {
+                    if reader
+                        .read_line(&mut line)
+                        .map_err(|e| DataError::io(path, e))?
+                        == 0
+                    {
                         break;
                     }
                     let trimmed = line.trim();
@@ -512,7 +603,7 @@ fn stream_rows(
                         continue;
                     }
                     let row: JsonlRow<'_> =
-                        serde_json::from_str(trimmed).context(JsonSnafu { path })?;
+                        serde_json::from_str(trimmed).map_err(|e| DataError::json(path, e))?;
                     let label = lang_to_idx(row.lang).unwrap_or(INVALID_LANG);
                     if label == INVALID_LANG {
                         skipped += 1;
@@ -525,12 +616,16 @@ fn stream_rows(
                 }
             }
             FileFormat::Tsv => {
-                let file = File::open(path).context(IoSnafu { path })?;
+                let file = File::open(path).map_err(|e| DataError::io(path, e))?;
                 let mut reader = BufReader::with_capacity(1 << 20, file);
                 let mut line = String::new();
                 loop {
                     line.clear();
-                    if reader.read_line(&mut line).context(IoSnafu { path })? == 0 {
+                    if reader
+                        .read_line(&mut line)
+                        .map_err(|e| DataError::io(path, e))?
+                        == 0
+                    {
                         break;
                     }
                     let trimmed = line.trim_end_matches(['\n', '\r']);

@@ -8,6 +8,7 @@ use std::path::PathBuf;
 
 use criterion::{BenchmarkId, Criterion, Throughput, black_box, criterion_group, criterion_main};
 use fearless_simd::Level;
+use rayon::prelude::*;
 use spellman_detector::features::{
     FeatureConfig, WordClass, bucket_tokens, classify_word, push_packed_tokens_routed, token_keys,
 };
@@ -244,7 +245,15 @@ fn bench_detect_synthetic(c: &mut Criterion) {
         b.iter(|| black_box(detector.detect_batch(black_box(&texts))))
     });
     group.bench_function("batch_par_512", |b| {
-        b.iter(|| black_box(detector.detect_batch_par(black_box(&texts))))
+        b.iter(|| {
+            black_box(
+                black_box(&texts)
+                    .par_iter()
+                    .with_min_len(64)
+                    .map(|t| detector.detect(t))
+                    .collect::<Vec<_>>(),
+            )
+        })
     });
     group.finish();
 }
@@ -267,7 +276,15 @@ fn bench_detect(c: &mut Criterion) {
         b.iter(|| black_box(detector.detect_batch(black_box(&texts))))
     });
     group.bench_function("batch_par_512", |b| {
-        b.iter(|| black_box(detector.detect_batch_par(black_box(&texts))))
+        b.iter(|| {
+            black_box(
+                black_box(&texts)
+                    .par_iter()
+                    .with_min_len(64)
+                    .map(|t| detector.detect(t))
+                    .collect::<Vec<_>>(),
+            )
+        })
     });
     group.throughput(Throughput::Bytes(RUS_TEXT.len() as u64));
     group.bench_function("single_rus", |b| {

@@ -16,7 +16,21 @@ use std::path::{Path, PathBuf};
 use std::time::Instant;
 
 use clap::{Parser, Subcommand};
+use rayon::prelude::*;
 use spellman_detector::{Detection, Detector, Lang};
+
+const PAR_MIN_BATCH: usize = 64;
+
+fn detect_par(detector: &Detector, texts: &[&str]) -> Vec<Detection> {
+    if texts.len() < PAR_MIN_BATCH {
+        return detector.detect_batch(texts);
+    }
+    texts
+        .par_iter()
+        .with_min_len(PAR_MIN_BATCH)
+        .map(|t| detector.detect(t))
+        .collect()
+}
 
 #[derive(Parser)]
 #[command(
@@ -137,7 +151,7 @@ fn detect(model_dir: &Path, lines: bool, json: bool) -> Result<(), Box<dyn Error
 
     if lines {
         let docs: Vec<&str> = input.lines().collect();
-        for d in detector.detect_batch_par(&docs) {
+        for d in detect_par(&detector, &docs) {
             write_detection(&mut out, &d, json)?;
         }
     } else {
@@ -192,7 +206,7 @@ fn eval(
     if single_thread {
         std::hint::black_box(detector.detect_batch(&refs[..refs.len().min(256)]));
     } else {
-        std::hint::black_box(detector.detect_batch_par(&refs[..refs.len().min(8192)]));
+        std::hint::black_box(detect_par(&detector, &refs[..refs.len().min(8192)]));
     }
 
     let mut preds = Vec::new();
@@ -202,7 +216,7 @@ fn eval(
         let batch = if single_thread {
             detector.detect_batch(&refs)
         } else {
-            detector.detect_batch_par(&refs)
+            detect_par(&detector, &refs)
         };
         let dt = t.elapsed();
         durations.push(dt);
@@ -297,7 +311,7 @@ fn bench(model_dir: &Path, repeats: usize, batch: usize) -> Result<(), Box<dyn E
     let mut par_times = Vec::with_capacity(repeats);
     for _ in 0..repeats {
         let t = Instant::now();
-        std::hint::black_box(detector.detect_batch_par(&full));
+        std::hint::black_box(detect_par(&detector, &full));
         par_times.push(t.elapsed());
     }
     par_times.sort();

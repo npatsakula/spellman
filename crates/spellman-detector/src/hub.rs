@@ -6,22 +6,53 @@
 //! storage format (int8 with per-column scales, ~8 MB at 2^18). Other
 //! repos may still keep a model under a subdirectory (`hf:owner/repo/dir`).
 
+use std::fmt;
 use std::path::PathBuf;
 
 /// Default Hub repo: the int8-col model at the root.
 pub const DEFAULT_HUB_REPO: &str = "vpermilp/spellman";
 
-#[derive(Debug, snafu::Snafu)]
+#[derive(Debug)]
 pub enum HubError {
-    #[snafu(display("hugging face hub: {source}"))]
     Api {
-        #[snafu(source(from(hf_hub::api::sync::ApiError, Box::new)))]
         source: Box<hf_hub::api::sync::ApiError>,
     },
-    #[snafu(display("bad hub ref {spec:?} (expected hf:<owner>/<repo>[/variant])"))]
-    BadRef { spec: String },
-    #[snafu(display("hub snapshot path has no parent directory"))]
+    BadRef {
+        spec: String,
+    },
     NoParent,
+}
+
+impl fmt::Display for HubError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            HubError::Api { source } => write!(f, "hugging face hub: {source}"),
+            HubError::BadRef { spec } => {
+                write!(
+                    f,
+                    "bad hub ref {spec:?} (expected hf:<owner>/<repo>[/variant])"
+                )
+            }
+            HubError::NoParent => write!(f, "hub snapshot path has no parent directory"),
+        }
+    }
+}
+
+impl std::error::Error for HubError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            HubError::Api { source } => Some(source.as_ref()),
+            _ => None,
+        }
+    }
+}
+
+impl From<hf_hub::api::sync::ApiError> for HubError {
+    fn from(source: hf_hub::api::sync::ApiError) -> Self {
+        HubError::Api {
+            source: Box::new(source),
+        }
+    }
 }
 
 /// Parse `hf:<owner>/<repo>[/variant]` into `(repo id, variant)`;
@@ -43,19 +74,15 @@ pub fn parse_hub_ref(spec: &str) -> Option<(String, Option<String>)> {
 /// the snapshot directory — a drop-in for the local model directories
 /// the loaders take.
 pub fn download_model(repo_id: &str, variant: Option<&str>) -> Result<PathBuf, HubError> {
-    use snafu::prelude::*;
-
-    let api = hf_hub::api::sync::Api::new().context(ApiSnafu)?;
+    let api = hf_hub::api::sync::Api::new()?;
     let repo = api.repo(hf_hub::Repo::with_revision(
         repo_id.to_string(),
         hf_hub::RepoType::Model,
         "main".into(),
     ));
     let prefix = variant.map(|v| format!("{v}/")).unwrap_or_default();
-    repo.get(&format!("{prefix}model.json")).context(ApiSnafu)?;
-    let weights = repo
-        .get(&format!("{prefix}model.safetensors"))
-        .context(ApiSnafu)?;
+    repo.get(&format!("{prefix}model.json"))?;
+    let weights = repo.get(&format!("{prefix}model.safetensors"))?;
     Ok(weights.parent().ok_or(HubError::NoParent)?.to_path_buf())
 }
 

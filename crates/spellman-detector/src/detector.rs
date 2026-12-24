@@ -11,40 +11,69 @@
 //! logit/softmax readout run through runtime-dispatched `fearless_simd` kernels
 //! in [`crate::simd`].
 
+use std::fmt;
 use std::path::Path;
 
 use fearless_simd::Level;
-use rayon::prelude::*;
-use snafu::prelude::*;
 use spellman_language::{Lang, NUM_LANGS};
 
 use crate::Detection;
 use crate::features::FeatureConfig;
 use crate::hash::FeatureHasher;
-use crate::model::{Model, ModelMetadata};
+use crate::model::{Model, ModelError, ModelMetadata};
 use crate::route::Route;
 use crate::simd::{self, TABLE_COLS, TableRow};
-
-/// Documents shorter than this batch threshold run sequentially in
-/// [`Detector::detect_batch_par`] to avoid rayon dispatch overhead.
-const PAR_MIN_BATCH: usize = 64;
 
 /// Token count threshold for chunking inside `i32` accumulation.
 /// Even if every lane were `-128i8`, `8_000_000 * 128 = 1.024e9 < i32::MAX`.
 const I32_CHUNK_LEN: usize = 8_000_000;
 
-#[derive(Debug, snafu::Snafu)]
+#[derive(Debug)]
 pub enum DetectorError {
-    #[snafu(display("model: {source}"))]
     Model {
-        #[snafu(source(from(crate::model::ModelError, Box::new)))]
-        source: Box<crate::model::ModelError>,
+        source: Box<ModelError>,
     },
-    #[snafu(display("hub: {source}"))]
+    #[cfg(feature = "hub")]
     Hub {
-        #[snafu(source(from(crate::hub::HubError, Box::new)))]
         source: Box<crate::hub::HubError>,
     },
+}
+
+impl fmt::Display for DetectorError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            DetectorError::Model { source } => write!(f, "model: {source}"),
+            #[cfg(feature = "hub")]
+            DetectorError::Hub { source } => write!(f, "hub: {source}"),
+        }
+    }
+}
+
+impl std::error::Error for DetectorError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            DetectorError::Model { source } => Some(source.as_ref()),
+            #[cfg(feature = "hub")]
+            DetectorError::Hub { source } => Some(source.as_ref()),
+        }
+    }
+}
+
+impl From<ModelError> for DetectorError {
+    fn from(source: ModelError) -> Self {
+        DetectorError::Model {
+            source: Box::new(source),
+        }
+    }
+}
+
+#[cfg(feature = "hub")]
+impl From<crate::hub::HubError> for DetectorError {
+    fn from(source: crate::hub::HubError) -> Self {
+        DetectorError::Hub {
+            source: Box::new(source),
+        }
+    }
 }
 
 /// Immutable, thread-safe (`Send + Sync`), SIMD-accelerated language detector.
@@ -70,7 +99,7 @@ impl Detector {
     /// Load a model from a local directory containing `model.json` and
     /// `model.safetensors` (or sharded safetensors + index).
     pub fn load(dir: &Path) -> Result<Self, DetectorError> {
-        let model = Model::load(dir).context(ModelSnafu)?;
+        let model = Model::load(dir)?;
         Ok(Self::from_model(model))
     }
 
@@ -106,16 +135,17 @@ impl Detector {
 
     /// Load the default model from the Hugging Face Hub
     /// ([`crate::hub::DEFAULT_HUB_REPO`]).
+    #[cfg(feature = "hub")]
     pub fn from_hub() -> Result<Self, DetectorError> {
-        let dir =
-            crate::hub::download_model(crate::hub::DEFAULT_HUB_REPO, None).context(HubSnafu)?;
+        let dir = crate::hub::download_model(crate::hub::DEFAULT_HUB_REPO, None)?;
         Self::load(&dir)
     }
 
     /// Load a model from any Hugging Face Hub repository (optionally under a
     /// `variant` subdirectory).
+    #[cfg(feature = "hub")]
     pub fn from_hub_repo(repo_id: &str, variant: Option<&str>) -> Result<Self, DetectorError> {
-        let dir = crate::hub::download_model(repo_id, variant).context(HubSnafu)?;
+        let dir = crate::hub::download_model(repo_id, variant)?;
         Self::load(&dir)
     }
 
@@ -212,22 +242,6 @@ impl Detector {
     /// Detect a batch of documents sequentially on the calling thread.
     pub fn detect_batch(&self, texts: &[&str]) -> Vec<Detection> {
         texts.iter().map(|t| self.detect(t)).collect()
-    }
-
-    /// Detect a batch of documents in parallel across the rayon thread pool.
-    ///
-    /// Falls back to sequential execution for small batches or when called
-    /// from inside an existing rayon worker (avoiding nested-parallelism
-    /// contention).
-    pub fn detect_batch_par(&self, texts: &[&str]) -> Vec<Detection> {
-        if texts.len() < PAR_MIN_BATCH || rayon::current_thread_index().is_some() {
-            return self.detect_batch(texts);
-        }
-        texts
-            .par_iter()
-            .with_min_len(PAR_MIN_BATCH)
-            .map(|t| self.detect(t))
-            .collect()
     }
 
     #[inline]
@@ -457,7 +471,7 @@ mod tests {
     }
 
     #[test]
-    fn batch_and_par_match_single() {
+    fn batch_and_threads_match_single() {
         let tmp = tempfile::tempdir().unwrap();
         test_support::write_test_model(tmp.path());
         let det = Detector::load(tmp.path()).unwrap();
@@ -476,19 +490,19 @@ mod tests {
         .collect();
 
         let seq = det.detect_batch(&texts);
-        let par = det.detect_batch_par(&texts);
-        assert_eq!(seq, par);
         for (t, d) in texts.iter().zip(&seq) {
             assert_eq!(*d, det.detect(t));
         }
 
-        // Calling detect_batch_par inside an existing rayon pool also matches.
-        let pool = rayon::ThreadPoolBuilder::new()
-            .num_threads(2)
-            .build()
-            .unwrap();
-        let nested = pool.install(|| det.detect_batch_par(&texts));
-        assert_eq!(seq, nested);
+        // Sharing `&Detector` concurrently across OS threads matches `detect_batch`.
+        let (left, right) = texts.split_at(texts.len() / 2);
+        let (l_res, r_res) = std::thread::scope(|s| {
+            let h1 = s.spawn(|| det.detect_batch(left));
+            let h2 = s.spawn(|| det.detect_batch(right));
+            (h1.join().unwrap(), h2.join().unwrap())
+        });
+        assert_eq!(&seq[..left.len()], l_res.as_slice());
+        assert_eq!(&seq[left.len()..], r_res.as_slice());
     }
 
     #[test]

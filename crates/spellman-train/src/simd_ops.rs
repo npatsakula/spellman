@@ -5,8 +5,8 @@
 
 use fearless_simd::{Level, Simd, SimdBase, SimdFloat, dispatch, f32x8};
 use rayon::prelude::*;
+use spellman_detector::NUM_LANGS;
 use spellman_detector::features::LEXICAL_FLAG;
-use spellman_language::NUM_LANGS;
 
 /// One scatter entry routed to an embedding stripe.
 #[derive(Copy, Clone, Debug)]

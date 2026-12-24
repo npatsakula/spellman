@@ -45,10 +45,10 @@
             || (pkgs.lib.hasSuffix ".json" path);
         };
 
-        # openssl is linked by hf-hub through native-tls.
+        # Pure-Rust TLS (rustls via ureq) needs no system OpenSSL; keep
+        # pkg-config only for any optional native libraries in dev shells.
         nativeBuildInputs = with pkgs; [
           pkg-config
-          openssl.dev
         ];
 
         commonArgs = {

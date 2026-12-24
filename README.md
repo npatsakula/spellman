@@ -44,9 +44,8 @@ let detector = Detector::from_hub()?;
 // One document of any length (infallible).
 let d = detector.detect("Съешь ещё этих мягких французских булок");
 
-// Sequential or parallel batches.
+// Sequential batch (share `&Detector` across threads or `rayon` for parallel batches).
 let seq = detector.detect_batch(&["Привет", "Hello"]);
-let par = detector.detect_batch_par(&["Привет", "Hello"]);
 ```
 
 A local model directory works too (`Detector::load`), and the language
@@ -108,7 +107,7 @@ Model load takes 1.7–3.8 ms. Single-document latency is 0.3–0.4 µs for shor
 sentences (`spellman bench`) and 0.94–1.05 µs for a ~300-byte paragraph, with
 steady-state parallel batches reaching 0.03–0.04 µs/doc.
 For multi-core workloads, share one `&Detector` (or `Arc<Detector>`) across
-threads or call `Detector::detect_batch_par`.
+threads — e.g. with `rayon`: `texts.par_iter().with_min_len(64).map(|t| detector.detect(t))`.
 
 See [docs/benchmarks.md](docs/benchmarks.md) for accuracy and baseline
 comparisons against other detectors, and [docs/design.md](docs/design.md) for

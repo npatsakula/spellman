@@ -21,12 +21,13 @@
 //! - all inference runs on CPU through safe, runtime-dispatched
 //!   `fearless_simd` kernels over the un-doubled int8 table (`[D, 32]`,
 //!   ~8 MiB at `D = 2^18`): [`Detector`] is immutable, `Send + Sync`, and
-//!   exposes infallible `detect`, `detect_batch`, and `detect_batch_par`
-//!   methods with no fixed batch or token limits.
+//!   exposes infallible `detect` and `detect_batch` methods with no fixed
+//!   batch or token limits (share `&Detector` across threads or `rayon`).
 
 pub mod detector;
 pub mod features;
 pub mod hash;
+#[cfg(feature = "hub")]
 pub mod hub;
 pub mod model;
 pub mod route;

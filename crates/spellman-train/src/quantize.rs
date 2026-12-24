@@ -1,34 +1,81 @@
 //! Per-column symmetric int8 quantization, f16 fold rounding, validation
 //! gating, and v3 safetensors export matching `spellman-detector`'s loader.
 
+use std::fmt;
 use std::fs;
 use std::path::Path;
 
 use rayon::prelude::*;
-use snafu::prelude::*;
 use spellman_detector::features::FeatureConfig;
 use spellman_detector::hash::HashId;
 use spellman_detector::model::{ModelMetadata, QuantSpec};
-use spellman_language::{Lang, NUM_LANGS};
+use spellman_detector::{Lang, NUM_LANGS};
 
 use crate::data::Ragged;
 
 const INT8_MAX: f32 = 127.0;
 
-#[derive(Debug, snafu::Snafu)]
+#[derive(Debug)]
 pub enum ExportError {
-    #[snafu(display("io: {source}"))]
-    Io { source: std::io::Error },
-    #[snafu(display("safetensors: {source}"))]
+    Io {
+        source: std::io::Error,
+    },
     Safetensors {
         source: safetensors::SafeTensorError,
     },
-    #[snafu(display("json: {source}"))]
-    Json { source: serde_json::Error },
-    #[snafu(display(
-        "quantization drop {drop_pp:+.2}pp exceeds --quant-max-drop {max_drop_pp:.2}pp"
-    ))]
-    QuantGateFailed { drop_pp: f64, max_drop_pp: f64 },
+    Json {
+        source: serde_json::Error,
+    },
+    QuantGateFailed {
+        drop_pp: f64,
+        max_drop_pp: f64,
+    },
+}
+
+impl fmt::Display for ExportError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            ExportError::Io { source } => write!(f, "io: {source}"),
+            ExportError::Safetensors { source } => write!(f, "safetensors: {source}"),
+            ExportError::Json { source } => write!(f, "json: {source}"),
+            ExportError::QuantGateFailed {
+                drop_pp,
+                max_drop_pp,
+            } => write!(
+                f,
+                "quantization drop {drop_pp:+.2}pp exceeds --quant-max-drop {max_drop_pp:.2}pp"
+            ),
+        }
+    }
+}
+
+impl std::error::Error for ExportError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            ExportError::Io { source } => Some(source),
+            ExportError::Safetensors { source } => Some(source),
+            ExportError::Json { source } => Some(source),
+            ExportError::QuantGateFailed { .. } => None,
+        }
+    }
+}
+
+impl From<std::io::Error> for ExportError {
+    fn from(source: std::io::Error) -> Self {
+        ExportError::Io { source }
+    }
+}
+
+impl From<safetensors::SafeTensorError> for ExportError {
+    fn from(source: safetensors::SafeTensorError) -> Self {
+        ExportError::Safetensors { source }
+    }
+}
+
+impl From<serde_json::Error> for ExportError {
+    fn from(source: serde_json::Error) -> Self {
+        ExportError::Json { source }
+    }
 }
 
 /// Round an `f32` to IEEE-754 binary16 (round-to-nearest-even) and back to
@@ -294,33 +341,33 @@ pub fn export_model(
         println!("  {}", quant_stats(&p16, &stored, &scales));
     }
 
-    fs::create_dir_all(out_dir).context(IoSnafu)?;
+    fs::create_dir_all(out_dir)?;
+
+    let stored_bytes: Vec<u8> = stored.iter().map(|&v| v as u8).collect();
+    let scales_bytes: Vec<u8> = scales.iter().flat_map(|v| v.to_le_bytes()).collect();
+    let bias_bytes: Vec<u8> = bias.iter().flat_map(|v| v.to_le_bytes()).collect();
 
     let p_view = safetensors::tensor::TensorView::new(
         safetensors::Dtype::I8,
         vec![num_rows, NUM_LANGS],
-        bytemuck::cast_slice(&stored),
-    )
-    .context(SafetensorsSnafu)?;
+        &stored_bytes,
+    )?;
     let scales_view = safetensors::tensor::TensorView::new(
         safetensors::Dtype::F32,
         vec![NUM_LANGS],
-        bytemuck::cast_slice(&scales),
-    )
-    .context(SafetensorsSnafu)?;
+        &scales_bytes,
+    )?;
     let bias_view = safetensors::tensor::TensorView::new(
         safetensors::Dtype::F32,
         vec![NUM_LANGS],
-        bytemuck::cast_slice(bias),
-    )
-    .context(SafetensorsSnafu)?;
+        &bias_bytes,
+    )?;
 
     safetensors::serialize_to_file(
         vec![("P", p_view), ("scales", scales_view), ("bias", bias_view)],
         None,
         &out_dir.join("model.safetensors"),
-    )
-    .context(SafetensorsSnafu)?;
+    )?;
 
     let meta = ModelMetadata {
         format: "spellman-model".into(),
@@ -339,8 +386,8 @@ pub fn export_model(
             scheme: "column".into(),
         },
     };
-    let json = serde_json::to_string_pretty(&meta).context(JsonSnafu)?;
-    fs::write(out_dir.join("model.json"), format!("{json}\n")).context(IoSnafu)?;
+    let json = serde_json::to_string_pretty(&meta)?;
+    fs::write(out_dir.join("model.json"), format!("{json}\n"))?;
     println!(
         "exported model to {} (theta={:.3}, int8-col)",
         out_dir.display(),

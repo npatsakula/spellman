@@ -21,12 +21,12 @@
 //! `(1/n) Σ P[token]` — so inference never touches an embedding table.
 
 use std::collections::HashMap;
+use std::fmt;
 use std::fs;
 use std::path::Path;
 
 use safetensors::{Dtype, SafeTensors};
 use serde::{Deserialize, Serialize};
-use snafu::prelude::*;
 
 use crate::features::FeatureConfig;
 use crate::hash::{FeatureHasher, HashId};
@@ -125,32 +125,79 @@ pub struct ColumnInt8 {
     pub scales: Vec<f32>,
 }
 
-#[derive(Debug, snafu::Snafu)]
+#[derive(Debug)]
 pub enum ModelError {
-    #[snafu(display("io: {source}"))]
-    Io { source: std::io::Error },
-    #[snafu(display("safetensors: {source}"))]
+    Io {
+        source: std::io::Error,
+    },
     Safetensors {
         source: safetensors::SafeTensorError,
     },
-    #[snafu(display("bad metadata: {message}"))]
-    Metadata { message: String },
-    #[snafu(display("missing tensor: {name}"))]
-    MissingTensor { name: String },
-    #[snafu(display("dtype mismatch for {name}: expected {expected}, got {actual}"))]
+    Metadata {
+        message: String,
+    },
+    MissingTensor {
+        name: String,
+    },
     DtypeMismatch {
         name: String,
         expected: &'static str,
         actual: String,
     },
-    #[snafu(display(
-        "tensor shape mismatch for {name}: expected {expected} elements, got {actual}"
-    ))]
     ShapeMismatch {
         name: String,
         expected: usize,
         actual: usize,
     },
+}
+
+impl fmt::Display for ModelError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            ModelError::Io { source } => write!(f, "io: {source}"),
+            ModelError::Safetensors { source } => write!(f, "safetensors: {source}"),
+            ModelError::Metadata { message } => write!(f, "bad metadata: {message}"),
+            ModelError::MissingTensor { name } => write!(f, "missing tensor: {name}"),
+            ModelError::DtypeMismatch {
+                name,
+                expected,
+                actual,
+            } => write!(
+                f,
+                "dtype mismatch for {name}: expected {expected}, got {actual}"
+            ),
+            ModelError::ShapeMismatch {
+                name,
+                expected,
+                actual,
+            } => write!(
+                f,
+                "tensor shape mismatch for {name}: expected {expected} elements, got {actual}"
+            ),
+        }
+    }
+}
+
+impl std::error::Error for ModelError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            ModelError::Io { source } => Some(source),
+            ModelError::Safetensors { source } => Some(source),
+            _ => None,
+        }
+    }
+}
+
+impl From<std::io::Error> for ModelError {
+    fn from(source: std::io::Error) -> Self {
+        ModelError::Io { source }
+    }
+}
+
+impl From<safetensors::SafeTensorError> for ModelError {
+    fn from(source: safetensors::SafeTensorError) -> Self {
+        ModelError::Safetensors { source }
+    }
 }
 
 #[derive(Deserialize)]
@@ -177,15 +224,13 @@ impl Model {
         Self::validate(&metadata)?;
         let single_path = dir.join("model.safetensors");
         if single_path.exists() {
-            let bytes = fs::read(&single_path).context(IoSnafu)?;
+            let bytes = fs::read(&single_path)?;
             return Self::from_safetensors_bytes(metadata, &bytes);
         }
         let index_path = dir.join("model.safetensors.index.json");
         if index_path.exists() {
-            let index: SafetensorsIndex = serde_json::from_str(
-                &fs::read_to_string(&index_path).context(IoSnafu)?,
-            )
-            .map_err(|e| ModelError::Metadata {
+            let index: SafetensorsIndex = serde_json::from_str(&fs::read_to_string(&index_path)?)
+                .map_err(|e| ModelError::Metadata {
                 message: format!("{index_path:?}: {e}"),
             })?;
             let mut shard_bytes: HashMap<String, Vec<u8>> = HashMap::new();
@@ -198,14 +243,14 @@ impl Model {
                             name: tensor_name.to_owned(),
                         })?;
                 if !shard_bytes.contains_key(shard) {
-                    let bytes = fs::read(dir.join(shard)).context(IoSnafu)?;
+                    let bytes = fs::read(dir.join(shard))?;
                     shard_bytes.insert(shard.clone(), bytes);
                 }
             }
             // Deserialize each unique shard once while borrowing from `shard_bytes`.
             let mut shards: HashMap<&str, SafeTensors<'_>> = HashMap::new();
             for (name, bytes) in &shard_bytes {
-                let st = SafeTensors::deserialize(bytes).context(SafetensorsSnafu)?;
+                let st = SafeTensors::deserialize(bytes)?;
                 shards.insert(name.as_str(), st);
             }
             let lookup = |name: &str| -> Result<safetensors::tensor::TensorView<'_>, ModelError> {
@@ -227,7 +272,7 @@ impl Model {
             let bias_view = lookup("bias")?;
             return Self::from_views(metadata, p_view, scales_view, bias_view);
         }
-        let bytes = fs::read(&single_path).context(IoSnafu)?;
+        let bytes = fs::read(&single_path)?;
         Self::from_safetensors_bytes(metadata, &bytes)
     }
 
@@ -238,7 +283,7 @@ impl Model {
         bytes: &[u8],
     ) -> Result<Model, ModelError> {
         Self::validate(&metadata)?;
-        let st = SafeTensors::deserialize(bytes).context(SafetensorsSnafu)?;
+        let st = SafeTensors::deserialize(bytes)?;
         let p_view = st.tensor("P").map_err(|_| ModelError::MissingTensor {
             name: "P".to_owned(),
         })?;
@@ -451,14 +496,14 @@ fn read_i8(name: &str, view: safetensors::tensor::TensorView<'_>) -> Result<Vec<
             actual: format!("{:?}", view.dtype()),
         });
     }
-    Ok(bytemuck::cast_slice::<u8, i8>(view.data()).to_vec())
+    Ok(view.data().iter().map(|&b| b as i8).collect())
 }
 
 /// Read and validate `model.json` from a model directory.
 pub fn read_metadata(dir: &Path) -> Result<ModelMetadata, ModelError> {
     let meta_path = dir.join("model.json");
     let metadata: ModelMetadata =
-        serde_json::from_str(&fs::read_to_string(&meta_path).context(IoSnafu)?).map_err(|e| {
+        serde_json::from_str(&fs::read_to_string(&meta_path)?).map_err(|e| {
             ModelError::Metadata {
                 message: format!("{meta_path:?}: {e}"),
             }
@@ -525,7 +570,7 @@ pub(crate) mod test_support {
             .enumerate()
             .map(|(i, v)| (v / scales[i % NUM_LANGS]).round().clamp(-127.0, 127.0) as i8)
             .collect();
-        let bias = vec![0.0f32; NUM_LANGS];
+        let bias = [0.0f32; NUM_LANGS];
         std::fs::write(
             dir.join("model.json"),
             serde_json::to_string(&fixture_metadata()).unwrap(),
@@ -542,25 +587,28 @@ pub(crate) mod test_support {
                 safetensors::tensor::TensorView::new(dtype, shape, bytes).unwrap(),
             )
         }
+        let q_bytes: Vec<u8> = q.iter().map(|&v| v as u8).collect();
+        let bias_bytes: Vec<u8> = bias.iter().flat_map(|v| v.to_le_bytes()).collect();
+        let scales_bytes: Vec<u8> = scales.iter().flat_map(|v| v.to_le_bytes()).collect();
         safetensors::serialize_to_file(
             vec![
                 view(
                     "P",
                     safetensors::Dtype::I8,
                     vec![table.len() / NUM_LANGS, NUM_LANGS],
-                    bytemuck::cast_slice(&q),
+                    &q_bytes,
                 ),
                 view(
                     "bias",
                     safetensors::Dtype::F32,
                     vec![NUM_LANGS],
-                    bytemuck::cast_slice(&bias),
+                    &bias_bytes,
                 ),
                 view(
                     "scales",
                     safetensors::Dtype::F32,
                     vec![NUM_LANGS],
-                    bytemuck::cast_slice(&scales),
+                    &scales_bytes,
                 ),
             ],
             None,
@@ -655,8 +703,11 @@ mod tests {
         // Also verify F16 scales/bias decoding: 1.0_f16 = 0x3C00, -0.5_f16 = 0xB800.
         let d = 1usize << meta.log2_d;
         let q = vec![0i8; (d + 1) * NUM_LANGS];
-        let scales_f16 = vec![0x3C00u16; NUM_LANGS];
-        let bias_f16 = vec![0xB800u16; NUM_LANGS];
+        let scales_f16 = [0x3C00u16; NUM_LANGS];
+        let bias_f16 = [0xB800u16; NUM_LANGS];
+        let q_bytes: Vec<u8> = q.iter().map(|&v| v as u8).collect();
+        let scales_bytes: Vec<u8> = scales_f16.iter().flat_map(|v| v.to_le_bytes()).collect();
+        let bias_bytes: Vec<u8> = bias_f16.iter().flat_map(|v| v.to_le_bytes()).collect();
         let st_bytes = safetensors::serialize(
             vec![
                 (
@@ -664,7 +715,7 @@ mod tests {
                     safetensors::tensor::TensorView::new(
                         safetensors::Dtype::I8,
                         vec![d + 1, NUM_LANGS],
-                        bytemuck::cast_slice(&q),
+                        &q_bytes,
                     )
                     .unwrap(),
                 ),
@@ -673,7 +724,7 @@ mod tests {
                     safetensors::tensor::TensorView::new(
                         safetensors::Dtype::F16,
                         vec![NUM_LANGS],
-                        bytemuck::cast_slice(&scales_f16),
+                        &scales_bytes,
                     )
                     .unwrap(),
                 ),
@@ -682,7 +733,7 @@ mod tests {
                     safetensors::tensor::TensorView::new(
                         safetensors::Dtype::F16,
                         vec![NUM_LANGS],
-                        bytemuck::cast_slice(&bias_f16),
+                        &bias_bytes,
                     )
                     .unwrap(),
                 ),

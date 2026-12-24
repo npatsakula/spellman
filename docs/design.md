@@ -314,9 +314,9 @@ accumulation overflow-proof for arbitrarily large inputs.
   SIMD tree argmax (highest index wins ties; padding lanes carry
   `bias = f32::NEG_INFINITY`), and a degree-6 Cody-Waite `fast_exp_neg_f32x8`
   softmax (`< 1e-6` error on `[-100, 0]`, exact `0.0` for `x <= -87`).
-- `Detector` is `Send + Sync` with `&self` methods: `detect`, `detect_batch`,
-  and `detect_batch_par` (which runs sequentially for batches < 64 or inside an
-  existing rayon worker to avoid nested-parallelism overhead).
+- `Detector` is `Send + Sync` with `&self` methods (`detect`, `detect_batch`)
+  so callers can share one instance directly across threads or any parallel
+  pool (e.g. `rayon` with `with_min_len(64)`) with zero penalty.
 
 ## Pure-Rust CPU trainer
 
