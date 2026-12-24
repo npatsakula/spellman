@@ -655,7 +655,7 @@ mod tests {
         let mut d_w = vec![0.0f32; w.len()];
         let mut d_b = vec![0.0f32; b.len()];
         let inv_batch = 1.0 / data.len() as f32;
-        for i in 0..data.len() {
+        for (i, &drop_flag) in drop_flags.iter().enumerate().take(data.len()) {
             let mut pooled = vec![0.0f32; dim];
             let mut dp = vec![0.0f32; dim];
             let count = pool_sample(
@@ -664,7 +664,7 @@ mod tests {
                 dim,
                 mask,
                 data.row_tokens(i),
-                drop_flags[i],
+                drop_flag,
                 &mut pooled,
             );
             let inv_len = if count > 0 { 1.0 / count as f32 } else { 0.0 };

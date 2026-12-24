@@ -277,27 +277,27 @@ fn head_forward_backward_impl<S: Simd>(
     let dim = pooled.len();
     let mut logits = [0.0f32; NUM_LANGS];
     let mut max = f32::NEG_INFINITY;
-    for c in 0..NUM_LANGS {
+    for (c, logit) in logits.iter_mut().enumerate() {
         let row = &head.w[c * dim..(c + 1) * dim];
         let v = dot_impl(simd, row, pooled) + head.b[c];
-        logits[c] = v;
+        *logit = v;
         if v > max {
             max = v;
         }
     }
     let mut exps = [0.0f32; NUM_LANGS];
     let mut sum = 0.0f32;
-    for c in 0..NUM_LANGS {
-        let e = (logits[c] - max).exp();
-        exps[c] = e;
+    for (e_out, &logit) in exps.iter_mut().zip(&logits) {
+        let e = (logit - max).exp();
+        *e_out = e;
         sum += e;
     }
     let inv_sum = 1.0 / sum;
     let loss = (sum.ln() + (max - logits[spec.y])) as f64;
 
     d_pooled_scaled.fill(0.0);
-    for c in 0..NUM_LANGS {
-        let p = exps[c] * inv_sum;
+    for (c, &exp) in exps.iter().enumerate() {
+        let p = exp * inv_sum;
         let dl = (p - if c == spec.y { 1.0 } else { 0.0 }) * spec.inv_batch;
         grads.d_b[c] += dl;
         let v_dl = f32x8::splat(simd, dl);
