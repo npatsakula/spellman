@@ -5,6 +5,7 @@ members = [
     "crates/spellman-detector",
     "crates/spellman-cli",
     "crates/spellman-train",
+    "crates/spellman-data",
 ]
 # benchmarks is standalone on purpose: lingua's model crates are a heavy
 # build that must not slow down everyday workspace commands.

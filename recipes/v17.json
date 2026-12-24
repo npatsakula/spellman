@@ -1,0 +1,617 @@
+{
+  "version": 17,
+  "seed": 42,
+  "cap_per_lang": 120000,
+  "cap_overrides": {},
+  "script_caps": {
+    "kaz_Cyrl": 120000,
+    "kaz_Latn": 80000,
+    "uzn_Cyrl": 120000,
+    "uzn_Latn": 120000,
+    "srp_Cyrl": 120000,
+    "srp_Latn": 120000,
+    "azj_Latn": 120000,
+    "azj_Cyrl": 40000,
+    "tuk_Latn": 120000,
+    "tuk_Cyrl": 10000
+  },
+  "short_floor": 0.50,
+  "wild_augment_frac": 0.05,
+  "short_augment_frac": 0.05,
+  "holdout_files": [
+    "eval/tatoeba_eval.tsv",
+    "eval/rusentitweet_eval.tsv",
+    "eval/rusentitweet_eval_v2.tsv",
+    "eval/cosmus_rus_eval.tsv",
+    "eval/cosmus_rus_eval_v2.tsv",
+    "eval/lit_rus_eval.tsv",
+    "eval/short_eval.tsv"
+  ],
+  "sources": [
+    {
+      "name": "base_v16_spellman",
+      "license": "ODC-By-1.0 / CC0-1.0 / MIT / Apache-2.0 / CC-BY-4.0 / CC-BY-SA-4.0 (v16 audited mix)",
+      "kind": {
+        "type": "hf_dataset",
+        "repo": "vpermilp/spellman",
+        "files": [
+          "data/train-00000-of-00001.parquet",
+          "data/val-00000-of-00001.parquet",
+          "data/test-00000-of-00001.parquet"
+        ],
+        "format": "parquet"
+      },
+      "lang_column": "lang",
+      "text_column": "text",
+      "register": "base_v16",
+      "ingest": { "mode": "raw", "min_chars": 1, "max_chars": 512, "drop_long": false }
+    },
+    {
+      "name": "aze_latn_fw2",
+      "license": "ODC-By-1.0",
+      "kind": {
+        "type": "hf_dataset",
+        "repo": "HuggingFaceFW/fineweb-2",
+        "path_prefix": "data/azj_Latn/train",
+        "format": "parquet"
+      },
+      "lang": "azj_Latn",
+      "register": "web",
+      "required_script": "Latn",
+      "min_script_ratio": 0.85,
+      "forbid_scripts": ["Arab"],
+      "ingest": { "mode": "window", "per_doc": 4, "min_chars": 20, "max_chars": 200 },
+      "max_docs": 60000,
+      "diverse": { "budget": 60000 }
+    },
+    {
+      "name": "aze_latn_reviews",
+      "license": "MIT",
+      "kind": {
+        "type": "hf_dataset",
+        "repo": "hajili/azerbaijani_review_sentiment_classification",
+        "files": ["train.csv", "test.csv"],
+        "format": "csv"
+      },
+      "lang": "azj_Latn",
+      "text_column": "content",
+      "register": "ugc",
+      "required_script": "Latn",
+      "min_script_ratio": 0.75,
+      "forbid_scripts": ["Cyrl", "Arab"],
+      "ingest": { "mode": "raw", "min_chars": 3, "max_chars": 512, "drop_long": false },
+      "max_rows": 120000
+    },
+    {
+      "name": "aze_latn_wiki",
+      "license": "CC-BY-SA-3.0",
+      "kind": {
+        "type": "hf_dataset",
+        "repo": "wikimedia/wikipedia",
+        "path_prefix": "20231101.az",
+        "format": "parquet"
+      },
+      "lang": "azj_Latn",
+      "register": "literary",
+      "required_script": "Latn",
+      "min_script_ratio": 0.90,
+      "ingest": { "mode": "window", "per_doc": 4, "min_chars": 20, "max_chars": 200 },
+      "max_docs": 20000,
+      "diverse": { "budget": 25000 }
+    },
+    {
+      "name": "aze_cyrl_fw2",
+      "license": "ODC-By-1.0",
+      "kind": {
+        "type": "hf_dataset",
+        "repo": "HuggingFaceFW/fineweb-2",
+        "path_prefix": "data/azj_Cyrl/train",
+        "format": "parquet"
+      },
+      "lang": "azj_Cyrl",
+      "register": "web",
+      "required_script": "Cyrl",
+      "min_script_ratio": 0.85,
+      "forbid_scripts": ["Arab"],
+      "ingest": { "mode": "window", "per_doc": 6, "min_chars": 20, "max_chars": 200 },
+      "max_docs": 10000
+    },
+    {
+      "name": "tur_latn_fw2",
+      "license": "ODC-By-1.0",
+      "kind": {
+        "type": "hf_dataset",
+        "repo": "HuggingFaceFW/fineweb-2",
+        "path_prefix": "data/tur_Latn/train",
+        "format": "parquet"
+      },
+      "lang": "tur_Latn",
+      "register": "web",
+      "required_script": "Latn",
+      "min_script_ratio": 0.85,
+      "no_chars": "əƏ",
+      "ingest": { "mode": "window", "per_doc": 4, "min_chars": 20, "max_chars": 200 },
+      "max_docs": 60000,
+      "diverse": { "budget": 50000 }
+    },
+    {
+      "name": "tur_latn_forums",
+      "license": "CC-BY-SA-4.0",
+      "kind": {
+        "type": "hf_dataset",
+        "repo": "turkish-nlp-suite/ForumSohbetleri",
+        "files": [
+          "donanimarsivi/train--00000-of-00001.jsonl",
+          "donanimhaber/train--00001-of-00002.jsonl",
+          "iyinet/train--00000-of-00001.jsonl"
+        ],
+        "format": "jsonl"
+      },
+      "lang": "tur_Latn",
+      "text_column": "texts",
+      "tokens_join": true,
+      "register": "ugc",
+      "required_script": "Latn",
+      "min_script_ratio": 0.75,
+      "no_chars": "əƏ",
+      "ingest": { "mode": "window", "per_doc": 4, "min_chars": 10, "max_chars": 200 },
+      "max_docs": 40000,
+      "max_rows": 120000
+    },
+    {
+      "name": "tur_latn_winvoker",
+      "license": "CC-BY-SA-4.0",
+      "kind": {
+        "type": "hf_dataset",
+        "repo": "winvoker/turkish-sentiment-analysis-dataset",
+        "files": ["train.csv", "test.csv"],
+        "format": "csv"
+      },
+      "lang": "tur_Latn",
+      "register": "ugc",
+      "exclude_prefix": { "label": ["Notr"] },
+      "required_script": "Latn",
+      "min_script_ratio": 0.75,
+      "no_chars": "əƏ",
+      "ingest": { "mode": "raw", "min_chars": 3, "max_chars": 512, "drop_long": false },
+      "max_rows": 100000
+    },
+    {
+      "name": "tuk_latn_fw2",
+      "license": "ODC-By-1.0",
+      "kind": {
+        "type": "hf_dataset",
+        "repo": "HuggingFaceFW/fineweb-2",
+        "path_prefix": "data/tuk_Latn/train",
+        "format": "parquet"
+      },
+      "lang": "tuk_Latn",
+      "register": "web",
+      "required_script": "Latn",
+      "min_script_ratio": 0.85,
+      "no_chars": "əƏğĞıİ",
+      "ingest": { "mode": "window", "per_doc": 4, "min_chars": 20, "max_chars": 200 },
+      "max_docs": 120000,
+      "diverse": { "budget": 110000 }
+    },
+    {
+      "name": "tuk_latn_wiki",
+      "license": "CC-BY-SA-3.0",
+      "kind": {
+        "type": "hf_dataset",
+        "repo": "wikimedia/wikipedia",
+        "path_prefix": "20231101.tk",
+        "format": "parquet"
+      },
+      "lang": "tuk_Latn",
+      "register": "literary",
+      "required_script": "Latn",
+      "min_script_ratio": 0.90,
+      "no_chars": "əƏğĞıİ",
+      "ingest": { "mode": "window", "per_doc": 5, "min_chars": 20, "max_chars": 200 },
+      "max_docs": 10000
+    },
+    {
+      "name": "tuk_cyrl_fw2",
+      "license": "ODC-By-1.0",
+      "kind": {
+        "type": "hf_dataset",
+        "repo": "HuggingFaceFW/fineweb-2",
+        "path_prefix": "data/tuk_Cyrl/train",
+        "format": "parquet"
+      },
+      "lang": "tuk_Cyrl",
+      "register": "web",
+      "required_script": "Cyrl",
+      "min_script_ratio": 0.85,
+      "ingest": { "mode": "window", "per_doc": 10, "min_chars": 20, "max_chars": 200 },
+      "max_docs": 2000
+    },
+    {
+      "name": "uzn_latn_fw2",
+      "license": "ODC-By-1.0",
+      "kind": {
+        "type": "hf_dataset",
+        "repo": "HuggingFaceFW/fineweb-2",
+        "path_prefix": "data/uzn_Latn/train",
+        "format": "parquet"
+      },
+      "lang": "uzn_Latn",
+      "register": "web",
+      "required_script": "Latn",
+      "min_script_ratio": 0.85,
+      "no_chars": "əƏçÇğĞıİöÖşŞüÜäÄňŇýÝžŽūŪŋŊ",
+      "ingest": { "mode": "window", "per_doc": 4, "min_chars": 20, "max_chars": 200 },
+      "max_docs": 60000,
+      "diverse": { "budget": 50000 }
+    },
+    {
+      "name": "uzn_latn_telegram",
+      "license": "Apache-2.0",
+      "kind": {
+        "type": "hf_dataset",
+        "repo": "tahrirchi/uz-crawl",
+        "files": ["data/telegram_blogs-00000-of-00001.parquet"],
+        "format": "parquet"
+      },
+      "lang": "uzn_Latn",
+      "register": "ugc",
+      "required_script": "Latn",
+      "min_script_ratio": 0.80,
+      "forbid_scripts": ["Cyrl"],
+      "ingest": { "mode": "raw", "min_chars": 3, "max_chars": 512, "drop_long": false },
+      "max_rows": 90000
+    },
+    {
+      "name": "uzn_latn_reviews",
+      "license": "MIT",
+      "kind": {
+        "type": "hf_dataset",
+        "repo": "risqaliyevds/sentiment-analysis-uzbek",
+        "files": ["data/train-00000-of-00001.parquet"],
+        "format": "parquet"
+      },
+      "lang": "uzn_Latn",
+      "text_column": "normalized_review_text",
+      "register": "ugc",
+      "required_script": "Latn",
+      "min_script_ratio": 0.80,
+      "forbid_scripts": ["Cyrl"],
+      "ingest": { "mode": "raw", "min_chars": 3, "max_chars": 512, "drop_long": false },
+      "max_rows": 100000
+    },
+    {
+      "name": "uzn_latn_digitaluz",
+      "license": "ODC-By-1.0",
+      "kind": {
+        "type": "hf_dataset",
+        "repo": "Digitaluz/uzbek-language-corpus",
+        "files": ["data/train-00000-of-00136.parquet", "data/train-00001-of-00136.parquet"],
+        "format": "parquet"
+      },
+      "lang": "uzn_Latn",
+      "register": "literary",
+      "where_eq": { "script": "Latin" },
+      "strip_literals": ["[PHONE]", "[NAME]", "[EMAIL]"],
+      "required_script": "Latn",
+      "min_script_ratio": 0.85,
+      "ingest": { "mode": "window", "per_doc": 4, "min_chars": 20, "max_chars": 200 },
+      "max_docs": 30000
+    },
+    {
+      "name": "kaz_latn_fw2_translit",
+      "license": "ODC-By-1.0",
+      "kind": {
+        "type": "hf_dataset",
+        "repo": "HuggingFaceFW/fineweb-2",
+        "path_prefix": "data/kaz_Cyrl/train",
+        "format": "parquet"
+      },
+      "lang": "kaz_Latn",
+      "register": "web_translit",
+      "required_script": "Cyrl",
+      "min_script_ratio": 0.85,
+      "no_chars": "ўЎ",
+      "ingest": { "mode": "window", "per_doc": 4, "min_chars": 20, "max_chars": 200 },
+      "max_docs": 40000,
+      "transliterate": "kaz_cyrl_to_latn",
+      "diverse": { "budget": 50000 }
+    },
+    {
+      "name": "kaz_latn_wiki_translit",
+      "license": "CC-BY-SA-3.0",
+      "kind": {
+        "type": "hf_dataset",
+        "repo": "wikimedia/wikipedia",
+        "path_prefix": "20231101.kk",
+        "format": "parquet"
+      },
+      "lang": "kaz_Latn",
+      "register": "literary_translit",
+      "required_script": "Cyrl",
+      "min_script_ratio": 0.85,
+      "no_chars": "ўЎ",
+      "ingest": { "mode": "window", "per_doc": 4, "min_chars": 20, "max_chars": 200 },
+      "max_docs": 25000,
+      "transliterate": "kaz_cyrl_to_latn",
+      "diverse": { "budget": 40000 }
+    },
+    {
+      "name": "ita_latn_fw2",
+      "license": "ODC-By-1.0",
+      "kind": {
+        "type": "hf_dataset",
+        "repo": "HuggingFaceFW/fineweb-2",
+        "path_prefix": "data/ita_Latn/train",
+        "format": "parquet"
+      },
+      "lang": "ita_Latn",
+      "register": "web",
+      "required_script": "Latn",
+      "min_script_ratio": 0.85,
+      "ingest": { "mode": "window", "per_doc": 4, "min_chars": 20, "max_chars": 200 },
+      "max_docs": 60000,
+      "diverse": { "budget": 50000 }
+    },
+    {
+      "name": "ita_latn_wiki",
+      "license": "CC-BY-SA-3.0",
+      "kind": {
+        "type": "hf_dataset",
+        "repo": "wikimedia/wikipedia",
+        "path_prefix": "20231101.it",
+        "format": "parquet"
+      },
+      "lang": "ita_Latn",
+      "register": "literary",
+      "required_script": "Latn",
+      "min_script_ratio": 0.90,
+      "ingest": { "mode": "window", "per_doc": 4, "min_chars": 20, "max_chars": 200 },
+      "max_docs": 20000,
+      "diverse": { "budget": 25000 }
+    },
+    {
+      "name": "ita_latn_roit_xmasa",
+      "license": "CC-BY-4.0",
+      "kind": {
+        "type": "hf_dataset",
+        "repo": "avramandrei/RoIt-XMASA",
+        "files": [
+          "data/train-00000-of-00001.parquet",
+          "data/validation-00000-of-00001.parquet",
+          "data/unlabeled-00000-of-00001.parquet"
+        ],
+        "format": "parquet"
+      },
+      "lang": "ita_Latn",
+      "register": "ugc",
+      "where_eq": { "language": "IT" },
+      "required_script": "Latn",
+      "min_script_ratio": 0.75,
+      "ingest": { "mode": "raw", "min_chars": 3, "max_chars": 512, "drop_long": false },
+      "max_rows": 100000
+    },
+    {
+      "name": "ita_latn_umsab_train",
+      "license": "CC-BY-3.0",
+      "kind": {
+        "type": "hf_dataset",
+        "repo": "cardiffnlp/tweet_sentiment_multilingual",
+        "files": ["data/italian/train.jsonl", "data/italian/validation.jsonl"],
+        "format": "jsonl"
+      },
+      "lang": "ita_Latn",
+      "register": "ugc",
+      "required_script": "Latn",
+      "min_script_ratio": 0.65,
+      "ingest": { "mode": "raw", "min_chars": 3, "max_chars": 512, "drop_long": false }
+    },
+    {
+      "name": "pol_latn_fw2",
+      "license": "ODC-By-1.0",
+      "kind": {
+        "type": "hf_dataset",
+        "repo": "HuggingFaceFW/fineweb-2",
+        "path_prefix": "data/pol_Latn/train",
+        "format": "parquet"
+      },
+      "lang": "pol_Latn",
+      "register": "web",
+      "required_script": "Latn",
+      "min_script_ratio": 0.85,
+      "no_chars": "řěůľĺôäďťň",
+      "ingest": { "mode": "window", "per_doc": 4, "min_chars": 20, "max_chars": 200 },
+      "max_docs": 60000,
+      "diverse": { "budget": 60000 }
+    },
+    {
+      "name": "pol_latn_wiki",
+      "license": "CC-BY-SA-3.0",
+      "kind": {
+        "type": "hf_dataset",
+        "repo": "wikimedia/wikipedia",
+        "path_prefix": "20231101.pl",
+        "format": "parquet"
+      },
+      "lang": "pol_Latn",
+      "register": "literary",
+      "required_script": "Latn",
+      "min_script_ratio": 0.90,
+      "no_chars": "řěůľĺôäďťň",
+      "ingest": { "mode": "window", "per_doc": 4, "min_chars": 20, "max_chars": 200 },
+      "max_docs": 25000,
+      "diverse": { "budget": 30000 }
+    },
+    {
+      "name": "pol_latn_allegro_reviews",
+      "license": "CC-BY-SA-4.0 (upstream KLEJ)",
+      "kind": {
+        "type": "hf_dataset",
+        "repo": "allegro/klej-allegro-reviews",
+        "files": ["train.csv", "valid.csv"],
+        "format": "csv"
+      },
+      "lang": "pol_Latn",
+      "register": "ugc",
+      "required_script": "Latn",
+      "min_script_ratio": 0.75,
+      "ingest": { "mode": "raw", "min_chars": 3, "max_chars": 512, "drop_long": false }
+    },
+    {
+      "name": "pol_latn_klej_cbd",
+      "license": "BSD-3-Clause (upstream PolEval 2019)",
+      "kind": {
+        "type": "hf_dataset",
+        "repo": "allegro/klej-cbd",
+        "files": ["train.csv"],
+        "format": "csv"
+      },
+      "lang": "pol_Latn",
+      "text_column": "sentence",
+      "register": "ugc",
+      "required_script": "Latn",
+      "min_script_ratio": 0.70,
+      "ingest": { "mode": "raw", "min_chars": 3, "max_chars": 512, "drop_long": false }
+    },
+    {
+      "name": "ron_latn_fw2",
+      "license": "ODC-By-1.0",
+      "kind": {
+        "type": "hf_dataset",
+        "repo": "HuggingFaceFW/fineweb-2",
+        "path_prefix": "data/ron_Latn/train",
+        "format": "parquet"
+      },
+      "lang": "ron_Latn",
+      "register": "web",
+      "required_script": "Latn",
+      "min_script_ratio": 0.85,
+      "forbid_scripts": ["Cyrl"],
+      "ingest": { "mode": "window", "per_doc": 4, "min_chars": 20, "max_chars": 200 },
+      "max_docs": 60000,
+      "diverse": { "budget": 50000 }
+    },
+    {
+      "name": "ron_latn_wiki",
+      "license": "CC-BY-SA-3.0",
+      "kind": {
+        "type": "hf_dataset",
+        "repo": "wikimedia/wikipedia",
+        "path_prefix": "20231101.ro",
+        "format": "parquet"
+      },
+      "lang": "ron_Latn",
+      "register": "literary",
+      "required_script": "Latn",
+      "min_script_ratio": 0.90,
+      "forbid_scripts": ["Cyrl"],
+      "ingest": { "mode": "window", "per_doc": 4, "min_chars": 20, "max_chars": 200 },
+      "max_docs": 20000,
+      "diverse": { "budget": 25000 }
+    },
+    {
+      "name": "ron_latn_roit_xmasa",
+      "license": "CC-BY-4.0",
+      "kind": {
+        "type": "hf_dataset",
+        "repo": "avramandrei/RoIt-XMASA",
+        "files": [
+          "data/train-00000-of-00001.parquet",
+          "data/validation-00000-of-00001.parquet",
+          "data/unlabeled-00000-of-00001.parquet"
+        ],
+        "format": "parquet"
+      },
+      "lang": "ron_Latn",
+      "register": "ugc",
+      "where_eq": { "language": "RO" },
+      "required_script": "Latn",
+      "min_script_ratio": 0.75,
+      "ingest": { "mode": "raw", "min_chars": 3, "max_chars": 512, "drop_long": false },
+      "max_rows": 100000
+    },
+    {
+      "name": "ron_latn_ro_offense",
+      "license": "Apache-2.0",
+      "kind": {
+        "type": "hf_dataset",
+        "repo": "readerbench/ro-offense",
+        "files": ["train.csv"],
+        "format": "csv"
+      },
+      "lang": "ron_Latn",
+      "register": "ugc",
+      "required_script": "Latn",
+      "min_script_ratio": 0.75,
+      "ingest": { "mode": "raw", "min_chars": 3, "max_chars": 512, "drop_long": false }
+    },
+    {
+      "name": "ron_latn_ro_fb_offense",
+      "license": "Apache-2.0",
+      "kind": {
+        "type": "hf_dataset",
+        "repo": "readerbench/ro-fb-offense",
+        "files": ["train.csv"],
+        "format": "csv"
+      },
+      "lang": "ron_Latn",
+      "register": "ugc",
+      "required_script": "Latn",
+      "min_script_ratio": 0.70,
+      "ingest": { "mode": "raw", "min_chars": 3, "max_chars": 512, "drop_long": false }
+    },
+    {
+      "name": "ron_latn_ro_stories",
+      "license": "Apache-2.0",
+      "kind": {
+        "type": "hf_dataset",
+        "repo": "readerbench/ro-stories",
+        "files": ["ro_paragraphs_12516.csv"],
+        "format": "csv"
+      },
+      "lang": "ron_Latn",
+      "text_column": "paragraph",
+      "register": "literary",
+      "required_script": "Latn",
+      "min_script_ratio": 0.85,
+      "ingest": { "mode": "window", "per_doc": 4, "min_chars": 20, "max_chars": 200 },
+      "max_docs": 15000
+    },
+    {
+      "name": "srp_latn_classla_forum",
+      "license": "CC0-1.0",
+      "kind": {
+        "type": "http_url",
+        "url": "https://www.clarin.si/repository/xmlui/bitstream/handle/11356/2079/CLASSLA-web.sr.2.0.jsonl.gz?sequence=1&isAllowed=y",
+        "format": "jsonl"
+      },
+      "lang": "srp_Latn",
+      "register": "ugc",
+      "where_eq": { "script": "Latin", "genre": "Forum" },
+      "required_script": "Latn",
+      "min_script_ratio": 0.85,
+      "forbid_scripts": ["Cyrl"],
+      "ingest": { "mode": "window", "per_doc": 3, "min_chars": 10, "max_chars": 200 },
+      "max_docs": 60000,
+      "max_rows": 80000
+    },
+    {
+      "name": "srp_latn_fw2",
+      "license": "ODC-By-1.0",
+      "kind": {
+        "type": "hf_dataset",
+        "repo": "HuggingFaceFW/fineweb-2",
+        "path_prefix": "data/srp_Latn/train",
+        "format": "parquet"
+      },
+      "lang": "srp_Latn",
+      "register": "web",
+      "required_script": "Latn",
+      "min_script_ratio": 0.90,
+      "forbid_scripts": ["Cyrl"],
+      "ingest": { "mode": "window", "per_doc": 4, "min_chars": 20, "max_chars": 200 },
+      "max_docs": 40000,
+      "diverse": { "budget": 40000 }
+    }
+  ]
+}
