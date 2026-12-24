@@ -48,6 +48,11 @@ if let Some(d) = detector.detect("Съешь ещё этих мягких фра
 
 // Sequential batch (share `&Detector` across threads or `rayon` for parallel batches).
 let seq = detector.detect_batch(&["Привет", "Hello"]);
+
+// Multi-language documents: quotes and language switches, ignoring lone loanwords.
+let text = "Он сказал: \"This is not going to work at all\", и вышел.";
+let spans = detector.detect_spans(text);
+let shares = spellman_detector::summarize_spans(text, &spans);
 ```
 
 A local model directory works too (`Detector::load`), and the language

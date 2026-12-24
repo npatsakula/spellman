@@ -27,6 +27,11 @@ if let Some(d) = detector.detect("Съешь ещё этих мягких фра
 // Sequential batch (`&Detector` is `Send + Sync` — share it across threads
 // or `rayon::par_iter` for parallel scoring with zero penalty).
 let seq = detector.detect_batch(&["Привет", "Hello"]);
+
+// Multi-language span segmentation (zero retraining, shares the same model).
+let text = "Он сказал: \"This is not going to work at all\", и вышел.";
+let spans = detector.detect_spans(text); // Balanced preset
+let shares = spellman_detector::summarize_spans(text, &spans);
 ```
 
 The language inventory is re-exported — always use `spellman_detector::Lang`

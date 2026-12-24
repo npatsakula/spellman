@@ -21,8 +21,9 @@
 //! - all inference runs on CPU through safe, runtime-dispatched
 //!   `fearless_simd` kernels over the un-doubled int8 table (`[D, 32]`,
 //!   ~8 MiB at `D = 2^18`): [`Detector`] is immutable, `Send + Sync`, and
-//!   exposes infallible `detect` and `detect_batch` methods with no fixed
-//!   batch or token limits (share `&Detector` across threads or `rayon`).
+//!   exposes infallible `detect`, `detect_batch`, and zero-retrain
+//!   multi-language span detection (`detect_spans*`) with no fixed batch or
+//!   token limits (share `&Detector` across threads or `rayon`).
 
 pub mod detector;
 pub mod features;
@@ -30,10 +31,12 @@ pub mod hash;
 #[cfg(feature = "hub")]
 pub mod hub;
 pub mod model;
+pub mod multi;
 pub mod route;
 pub mod simd;
 
 pub use detector::{Detector, DetectorError};
+pub use multi::{LanguageShare, LanguageSpan, MultiLangConfig, MultiLangPreset, summarize_spans};
 pub use route::{MODEL_LANGS, NUM_MODEL_LANGS, Route, ScriptGroup};
 
 // The language inventory is re-exported wholesale so callers never need a

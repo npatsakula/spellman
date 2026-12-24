@@ -15,9 +15,11 @@ use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
 use std::time::Instant;
 
-use clap::{Parser, Subcommand};
+use clap::{Parser, Subcommand, ValueEnum};
 use rayon::prelude::*;
-use spellman_detector::{Detection, Detector, Lang, Script};
+use spellman_detector::{
+    Detection, Detector, Lang, LanguageSpan, MultiLangPreset, Script, summarize_spans,
+};
 
 const PAR_MIN_BATCH: usize = 64;
 
@@ -48,6 +50,24 @@ struct Cli {
     command: Command,
 }
 
+#[derive(Copy, Clone, Debug, Default, ValueEnum)]
+enum CliPreset {
+    Conservative,
+    #[default]
+    Balanced,
+    Sensitive,
+}
+
+impl From<CliPreset> for MultiLangPreset {
+    fn from(value: CliPreset) -> Self {
+        match value {
+            CliPreset::Conservative => MultiLangPreset::Conservative,
+            CliPreset::Balanced => MultiLangPreset::Balanced,
+            CliPreset::Sensitive => MultiLangPreset::Sensitive,
+        }
+    }
+}
+
 #[derive(Subcommand)]
 enum Command {
     /// Detect the language of stdin; prints one ISO 639-3 code (`und` when
@@ -59,6 +79,12 @@ enum Command {
         /// Print JSON records (lang/script/name/confidence/uncertain) instead of bare codes.
         #[arg(long)]
         json: bool,
+        /// Segment mixed-language text into contiguous spans without retraining.
+        #[arg(long)]
+        multi: bool,
+        /// Sensitivity preset for `--multi`.
+        #[arg(long, value_enum, default_value_t = CliPreset::Balanced)]
+        preset: CliPreset,
     },
     /// Accuracy + throughput over eval TSV files (`code<TAB>text` per line).
     Eval {
@@ -106,7 +132,12 @@ fn main() {
         }
     };
     let result = match &cli.command {
-        Command::Detect { lines, json } => detect(&model_dir, *lines, *json),
+        Command::Detect {
+            lines,
+            json,
+            multi,
+            preset,
+        } => detect(&model_dir, *lines, *json, *multi, (*preset).into()),
         Command::Eval {
             files,
             single_thread,
@@ -150,7 +181,79 @@ fn write_detection(out: &mut impl Write, d: Option<Detection>, json: bool) -> io
     }
 }
 
-fn detect(model_dir: &Path, lines: bool, json: bool) -> Result<(), Box<dyn Error>> {
+fn write_spans(
+    out: &mut impl Write,
+    text: &str,
+    spans: &[LanguageSpan],
+    json: bool,
+) -> io::Result<()> {
+    if json {
+        let shares = summarize_spans(text, spans);
+        let spans_json: Vec<serde_json::Value> = spans
+            .iter()
+            .map(|s| {
+                let slice = &text[s.range()];
+                match s.detection {
+                    Some(d) => serde_json::json!({
+                        "start": s.start,
+                        "end": s.end,
+                        "lang": d.lang.code(),
+                        "script": d.script.code(),
+                        "nllb": d.nllb(),
+                        "confidence": d.confidence,
+                        "uncertain": d.is_uncertain,
+                        "text": slice,
+                    }),
+                    None => serde_json::json!({
+                        "start": s.start,
+                        "end": s.end,
+                        "lang": "und",
+                        "script": serde_json::Value::Null,
+                        "nllb": "und",
+                        "confidence": 0.0,
+                        "uncertain": true,
+                        "text": slice,
+                    }),
+                }
+            })
+            .collect();
+        let shares_json: Vec<serde_json::Value> = shares
+            .iter()
+            .map(|sh| {
+                serde_json::json!({
+                    "lang": sh.lang.map_or("und", Lang::code),
+                    "script": sh.script.map(Script::code),
+                    "share": sh.share,
+                    "bytes": sh.bytes,
+                    "span_count": sh.span_count,
+                })
+            })
+            .collect();
+        let record = serde_json::json!({
+            "spans": spans_json,
+            "shares": shares_json,
+        });
+        writeln!(out, "{record}")
+    } else {
+        for s in spans {
+            let (tag, conf) = match s.detection {
+                Some(d) => (d.nllb(), d.confidence),
+                None => ("und".to_owned(), 0.0),
+            };
+            let snippet = text[s.range()].escape_default();
+            writeln!(out, "{}..{}\t{tag}\t{conf:.3}\t{snippet}", s.start, s.end)?;
+        }
+        Ok(())
+    }
+}
+
+fn detect(
+    model_dir: &Path,
+    lines: bool,
+    json: bool,
+    multi: bool,
+    preset: MultiLangPreset,
+) -> Result<(), Box<dyn Error>> {
     let mut input = String::new();
     let mut stdin = io::stdin().lock();
     stdin.read_to_string(&mut input)?;
@@ -159,7 +262,28 @@ fn detect(model_dir: &Path, lines: bool, json: bool) -> Result<(), Box<dyn Error
     let stdout = io::stdout();
     let mut out = stdout.lock();
 
-    if lines {
+    if multi {
+        if lines {
+            let docs: Vec<&str> = input.lines().collect();
+            let results: Vec<Vec<LanguageSpan>> = if docs.len() < PAR_MIN_BATCH {
+                docs.iter()
+                    .map(|t| detector.detect_spans_with_preset(t, preset))
+                    .collect()
+            } else {
+                docs.par_iter()
+                    .with_min_len(PAR_MIN_BATCH)
+                    .map(|t| detector.detect_spans_with_preset(t, preset))
+                    .collect()
+            };
+            for (doc, spans) in docs.iter().zip(&results) {
+                write_spans(&mut out, doc, spans, json)?;
+            }
+        } else {
+            let trimmed = input.trim();
+            let spans = detector.detect_spans_with_preset(trimmed, preset);
+            write_spans(&mut out, trimmed, &spans, json)?;
+        }
+    } else if lines {
         let docs: Vec<&str> = input.lines().collect();
         for d in detect_par(&detector, &docs) {
             write_detection(&mut out, d, json)?;
@@ -421,5 +545,39 @@ mod tests {
         assert_eq!(record["script"], "Latn");
         assert_eq!(record["name"], "Kazakh");
         assert_eq!(record["uncertain"], false);
+    }
+
+    #[test]
+    fn write_spans_plain_and_json_output() {
+        let text = "Привет, \"Hello world\"";
+        let spans = vec![
+            LanguageSpan {
+                start: 0,
+                end: "Привет, ".len(),
+                detection: Some(detection(Lang::Rus, Script::Cyrillic, 0.99, false)),
+            },
+            LanguageSpan {
+                start: "Привет, ".len(),
+                end: text.len(),
+                detection: Some(detection(Lang::Eng, Script::Latin, 0.95, false)),
+            },
+        ];
+
+        let mut plain = Vec::new();
+        write_spans(&mut plain, text, &spans, false).unwrap();
+        let plain = String::from_utf8(plain).unwrap();
+        let lines: Vec<&str> = plain.lines().collect();
+        assert_eq!(lines.len(), 2);
+        assert!(lines[0].contains("\trus_Cyrl\t0.990\t"));
+        assert!(lines[1].contains("\teng_Latn\t0.950\t"));
+
+        let mut json_buf = Vec::new();
+        write_spans(&mut json_buf, text, &spans, true).unwrap();
+        let val: serde_json::Value =
+            serde_json::from_str(String::from_utf8(json_buf).unwrap().trim()).unwrap();
+        assert_eq!(val["spans"].as_array().unwrap().len(), 2);
+        assert_eq!(val["spans"][0]["nllb"], "rus_Cyrl");
+        assert_eq!(val["spans"][1]["nllb"], "eng_Latn");
+        assert_eq!(val["shares"].as_array().unwrap().len(), 2);
     }
 }

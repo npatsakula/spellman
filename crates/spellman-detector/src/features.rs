@@ -273,6 +273,83 @@ fn classify_word_slow(word: &str) -> WordClass {
     WordClass::Word
 }
 
+/// Emit char n-grams (`cfg.n_min..=cfg.n_max`) over `[BOW, lower(word)..., EOW]`
+/// and the word-unigram key for a single pre-classified word (after `#`-stripping,
+/// raw characters — not a sentinel), returning its FNV-1a-64 hash for optional
+/// bigram chaining.
+///
+/// Shares the exact rolling packer and case-folding logic with
+/// [`for_each_key_observed`], so word-level multi-language scoring stays
+/// bit-identical to the document-level feature pipeline.
+#[inline]
+pub(crate) fn push_word_unigram_keys(word: &str, cfg: &FeatureConfig, out: &mut Vec<u64>) -> u64 {
+    let n_max = (cfg.n_max as usize).min(N_TAG.len() - 1);
+    let n_min = cfg.n_min as usize;
+    let mut r: u64 = 0;
+    let mut len: usize = 0;
+    let mut h: u64 = FNV_OFFSET;
+
+    #[inline(always)]
+    #[allow(clippy::needless_range_loop)]
+    fn feed_vec(
+        r: &mut u64,
+        len: &mut usize,
+        c: u64,
+        n_min: usize,
+        n_max: usize,
+        out: &mut Vec<u64>,
+    ) {
+        let nr = (*r << CP_BITS) | (c & CP_MASK);
+        *r = nr;
+        let nl = *len + 1;
+        *len = nl;
+        if n_min == 1 && n_max == 5 {
+            out.push((nr & M1) ^ N_TAG[1]);
+            if nl >= 2 {
+                out.push((nr & M2) ^ N_TAG[2]);
+                if nl >= 3 {
+                    out.push((nr & M3) ^ N_TAG[3]);
+                    if nl >= 4 {
+                        out.push(nr ^ N_TAG[4]);
+                        if nl >= 5 {
+                            out.push(nr ^ N_TAG[5]);
+                        }
+                    }
+                }
+            }
+            return;
+        }
+        for n in n_min..n_max.min(nl) + 1 {
+            let window = match n {
+                1 => nr & M1,
+                2 => nr & M2,
+                3 => nr & M3,
+                _ => nr,
+            };
+            out.push(window ^ N_TAG[n]);
+        }
+    }
+
+    feed_vec(&mut r, &mut len, BOW as u64, n_min, n_max, out);
+    for c in word.chars() {
+        match fast_lower(c) {
+            Some(lc) => {
+                feed_vec(&mut r, &mut len, lc as u64, n_min, n_max, out);
+                h = fnv_step(h, lc as u64);
+            }
+            None => {
+                for lc in c.to_lowercase() {
+                    feed_vec(&mut r, &mut len, lc as u64, n_min, n_max, out);
+                    h = fnv_step(h, lc as u64);
+                }
+            }
+        }
+    }
+    feed_vec(&mut r, &mut len, EOW as u64, n_min, n_max, out);
+    out.push(word_unigram_key(h));
+    h
+}
+
 /// Inline ASCII-fast-path whitespace splitter bit-identical to
 /// `str::split_whitespace()`.
 ///
@@ -1802,6 +1879,37 @@ mod tests {
                 &mut capped_tagged,
             );
             assert_eq!(capped_tagged, &tagged[..tagged.len().min(cap)]);
+        }
+    }
+
+    #[test]
+    fn push_word_unigram_keys_matches_token_keys() {
+        for cfg in [
+            FeatureConfig::default(),
+            FeatureConfig { n_min: 1, n_max: 3 },
+            FeatureConfig { n_min: 2, n_max: 4 },
+        ] {
+            for word in [
+                "Hello",
+                "a",
+                "don't",
+                "Привет",
+                "Қазақша",
+                "İstanbul",
+                "ß",
+                "ﬃ",
+                "l’homme",
+            ] {
+                let mut got = Vec::new();
+                let h = push_word_unigram_keys(word, &cfg, &mut got);
+                let expected = token_keys(word, &cfg);
+                assert_eq!(got, expected, "keys mismatch for {word:?} {cfg:?}");
+                assert_eq!(
+                    Some(&word_unigram_key(h)),
+                    expected.last(),
+                    "hash mismatch for {word:?} {cfg:?}"
+                );
+            }
         }
     }
 }
