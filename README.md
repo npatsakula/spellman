@@ -41,8 +41,10 @@ use spellman_detector::Detector;
 // Immutable, Send + Sync — share one instance across threads.
 let detector = Detector::from_hub()?;
 
-// One document of any length (infallible).
-let d = detector.detect("Съешь ещё этих мягких французских булок");
+// One document of any length (`None` if no supported-script letters).
+if let Some(d) = detector.detect("Съешь ещё этих мягких французских булок") {
+    println!("{d} ({:.2})", d.confidence); // rus_Cyrl (0.99)
+}
 
 // Sequential batch (share `&Detector` across threads or `rayon` for parallel batches).
 let seq = detector.detect_batch(&["Привет", "Hello"]);

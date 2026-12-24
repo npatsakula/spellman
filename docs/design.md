@@ -49,6 +49,18 @@ the argmax target of a trained column. Model columns are contiguous per
 group (Cyrillic 0..21, Latin 21..26), so the scoring loop touches only its
 group's slice of the folded table.
 
+`Detector::detect` returns `Option<Detection>` (`None` when no
+supported-script letters are present), where both `Detection::lang: Lang`
+and `Detection::script: Script` are non-optional — no dual `Option`s or
+impossible `(Some, None)` states. `Lang` lists all supported writing
+systems via `Lang::scripts()` (primary first, e.g. `&[Cyrillic, Latin]`
+for Serbian, Kazakh, and Uzbek) with parallel NLLB-200 / FLORES-style
+codes via `nllb_codes()` / `nllb_for(script)` / `Lang::from_nllb`.
+`Script` exposes ISO 15924 four-letter codes (`code()` / `iso_15924()`,
+`Display`, `FromStr`, with `Script::Kana` mapping to `"Jpan"`), and
+`Detection` provides `nllb()`, `Display` (formatted as the NLLB code),
+and `bcp47()` (e.g. `"ru-Cyrl"`, `"kk-Latn"`, `"sah-Cyrl"`).
+
 ## Feature pipeline
 
 Implemented in `crates/spellman-detector/src/features.rs`, frozen by

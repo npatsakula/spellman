@@ -17,11 +17,11 @@ use std::time::Instant;
 
 use clap::{Parser, Subcommand};
 use rayon::prelude::*;
-use spellman_detector::{Detection, Detector, Lang};
+use spellman_detector::{Detection, Detector, Lang, Script};
 
 const PAR_MIN_BATCH: usize = 64;
 
-fn detect_par(detector: &Detector, texts: &[&str]) -> Vec<Detection> {
+fn detect_par(detector: &Detector, texts: &[&str]) -> Vec<Option<Detection>> {
     if texts.len() < PAR_MIN_BATCH {
         return detector.detect_batch(texts);
     }
@@ -56,7 +56,7 @@ enum Command {
         /// Treat each input line as its own document (one code per line).
         #[arg(long)]
         lines: bool,
-        /// Print JSON records (lang/name/confidence/uncertain) instead of bare codes.
+        /// Print JSON records (lang/script/name/confidence/uncertain) instead of bare codes.
         #[arg(long)]
         json: bool,
     },
@@ -122,18 +122,28 @@ fn main() {
 
 /// ISO 639-3 code of a detection; `und` (undetermined) when the router
 /// found no letters from a supported script.
-fn code_of(d: &Detection) -> &str {
-    d.lang.map(Lang::code).unwrap_or("und")
+fn code_of(d: Option<Detection>) -> &'static str {
+    d.map(|d| d.lang.code()).unwrap_or("und")
 }
 
-fn write_detection(out: &mut impl Write, d: &Detection, json: bool) -> io::Result<()> {
+fn write_detection(out: &mut impl Write, d: Option<Detection>, json: bool) -> io::Result<()> {
     if json {
-        let record = serde_json::json!({
-            "lang": code_of(d),
-            "name": d.lang.map(Lang::name).unwrap_or("Undetermined"),
-            "confidence": d.confidence,
-            "uncertain": d.is_uncertain,
-        });
+        let record = match d {
+            Some(d) => serde_json::json!({
+                "lang": d.lang.code(),
+                "script": d.script.code(),
+                "name": d.lang.name(),
+                "confidence": d.confidence,
+                "uncertain": d.is_uncertain,
+            }),
+            None => serde_json::json!({
+                "lang": "und",
+                "script": serde_json::Value::Null,
+                "name": "Undetermined",
+                "confidence": 0.0,
+                "uncertain": true,
+            }),
+        };
         writeln!(out, "{record}")
     } else {
         writeln!(out, "{}", code_of(d))
@@ -152,11 +162,11 @@ fn detect(model_dir: &Path, lines: bool, json: bool) -> Result<(), Box<dyn Error
     if lines {
         let docs: Vec<&str> = input.lines().collect();
         for d in detect_par(&detector, &docs) {
-            write_detection(&mut out, &d, json)?;
+            write_detection(&mut out, d, json)?;
         }
     } else {
         let d = detector.detect(input.trim());
-        write_detection(&mut out, &d, json)?;
+        write_detection(&mut out, d, json)?;
     }
     out.flush()?;
     Ok(())
@@ -232,7 +242,7 @@ fn eval(
     let ok = rows
         .iter()
         .zip(&preds)
-        .filter(|((gold, _), d)| d.lang == Some(*gold))
+        .filter(|((gold, _), d)| d.is_some_and(|d| d.lang == *gold))
         .count();
     println!(
         "accuracy:   {}/{} ({:.2}%)",
@@ -275,18 +285,26 @@ fn bench(model_dir: &Path, repeats: usize, batch: usize) -> Result<(), Box<dyn E
     let load = t.elapsed();
 
     let results = detector.detect_batch(&PROBES);
-    assert_eq!(results[8].lang, Some(Lang::Cmn));
-    assert_eq!(results[9].lang, Some(Lang::Jpn));
-    assert_eq!(results[10].lang, None);
+    assert_eq!(
+        results[8].map(|d| (d.lang, d.script)),
+        Some((Lang::Cmn, Script::Han))
+    );
+    assert_eq!(
+        results[9].map(|d| (d.lang, d.script)),
+        Some((Lang::Jpn, Script::Kana))
+    );
+    assert_eq!(results[10], None);
 
     println!("load: {load:?}");
     println!("probes:");
     for (text, d) in PROBES.iter().zip(&results) {
-        let flag = if d.is_uncertain { "  (uncertain)" } else { "" };
-        println!(
-            "  {:>40.40}  {:?}  conf={:.3}{flag}",
-            text, d.lang, d.confidence
-        );
+        match d {
+            Some(d) => {
+                let flag = if d.is_uncertain { "  (uncertain)" } else { "" };
+                println!("  {:>40.40}  {d:<8}  conf={:.3}{flag}", text, d.confidence);
+            }
+            None => println!("  {:>40.40}  {:<8}  (no script)", text, "und"),
+        }
     }
 
     let full: Vec<&str> = PROBES.iter().copied().cycle().take(batch).collect();
@@ -341,9 +359,10 @@ fn bench(model_dir: &Path, repeats: usize, batch: usize) -> Result<(), Box<dyn E
 mod tests {
     use super::*;
 
-    fn detection(lang: Option<Lang>, confidence: f32, uncertain: bool) -> Detection {
+    fn detection(lang: Lang, script: Script, confidence: f32, uncertain: bool) -> Detection {
         Detection {
             lang,
+            script,
             confidence,
             is_uncertain: uncertain,
         }
@@ -352,21 +371,54 @@ mod tests {
     #[test]
     fn bare_code_output() {
         let mut buf = Vec::new();
-        write_detection(&mut buf, &detection(Some(Lang::Kaz), 0.99, false), false).unwrap();
+        write_detection(
+            &mut buf,
+            Some(detection(Lang::Kaz, Script::Cyrillic, 0.99, false)),
+            false,
+        )
+        .unwrap();
         assert_eq!(String::from_utf8(buf).unwrap(), "kaz\n");
     }
 
     #[test]
     fn undetermined_and_json_output() {
         let mut buf = Vec::new();
-        write_detection(&mut buf, &detection(None, 0.0, true), false).unwrap();
+        write_detection(&mut buf, None, false).unwrap();
         assert_eq!(String::from_utf8(buf).unwrap(), "und\n");
 
         let mut buf = Vec::new();
-        write_detection(&mut buf, &detection(Some(Lang::Kaz), 0.99, false), true).unwrap();
+        write_detection(&mut buf, None, true).unwrap();
+        let record: serde_json::Value =
+            serde_json::from_str(String::from_utf8(buf).unwrap().trim()).unwrap();
+        assert_eq!(record["lang"], "und");
+        assert!(record["script"].is_null());
+        assert_eq!(record["uncertain"], true);
+
+        let mut buf = Vec::new();
+        write_detection(
+            &mut buf,
+            Some(detection(Lang::Kaz, Script::Cyrillic, 0.99, false)),
+            true,
+        )
+        .unwrap();
         let record: serde_json::Value =
             serde_json::from_str(String::from_utf8(buf).unwrap().trim()).unwrap();
         assert_eq!(record["lang"], "kaz");
+        assert_eq!(record["script"], "Cyrl");
+        assert_eq!(record["name"], "Kazakh");
+        assert_eq!(record["uncertain"], false);
+
+        let mut buf = Vec::new();
+        write_detection(
+            &mut buf,
+            Some(detection(Lang::Kaz, Script::Latin, 0.99, false)),
+            true,
+        )
+        .unwrap();
+        let record: serde_json::Value =
+            serde_json::from_str(String::from_utf8(buf).unwrap().trim()).unwrap();
+        assert_eq!(record["lang"], "kaz");
+        assert_eq!(record["script"], "Latn");
         assert_eq!(record["name"], "Kazakh");
         assert_eq!(record["uncertain"], false);
     }

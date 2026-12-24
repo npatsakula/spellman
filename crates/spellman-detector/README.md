@@ -16,8 +16,12 @@ use spellman_detector::Detector;
 // Immutable, Send + Sync — share one instance across threads.
 let detector = Detector::from_hub()?;
 
-// One document of any length.
-let d = detector.detect("Съешь ещё этих мягких французских булок");
+// One document of any length (`None` if no supported-script letters).
+if let Some(d) = detector.detect("Съешь ещё этих мягких французских булок") {
+    // d.lang == Lang::Rus, d.script == Script::Cyrillic
+    // d.nllb() == "rus_Cyrl", d.bcp47() == "ru-Cyrl"
+    println!("{d} ({:.2})", d.confidence);
+}
 
 // Sequential batch (`&Detector` is `Send + Sync` — share it across threads
 // or `rayon::par_iter` for parallel scoring with zero penalty).

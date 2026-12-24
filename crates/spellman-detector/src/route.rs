@@ -39,11 +39,21 @@ impl ScriptGroup {
             ScriptGroup::Direct => 26..NUM_LANGS,
         }
     }
+
+    /// Observed dominant script for this group (`None` for
+    /// [`ScriptGroup::Direct`], which spans multiple unique-script languages).
+    pub const fn script(self) -> Option<Script> {
+        match self {
+            ScriptGroup::Cyrillic => Some(Script::Cyrillic),
+            ScriptGroup::Latin => Some(Script::Latin),
+            ScriptGroup::Direct => None,
+        }
+    }
 }
 
-/// Group owning a language's model columns, derived from its script.
+/// Group owning a language's model columns, derived from its primary script.
 pub const fn group_of(lang: Lang) -> ScriptGroup {
-    match lang.script() {
+    match lang.scripts()[0] {
         Script::Cyrillic => ScriptGroup::Cyrillic,
         Script::Latin => ScriptGroup::Latin,
         _ => ScriptGroup::Direct,
@@ -59,6 +69,18 @@ pub enum Route {
     Direct(Lang),
     /// No letters from a supported script were found.
     Unknown,
+}
+
+impl Route {
+    /// Dominant supported script observed in the routed text, or `None` for
+    /// [`Route::Unknown`].
+    pub const fn script(self) -> Option<Script> {
+        match self {
+            Route::Group(group) => group.script(),
+            Route::Direct(lang) => Some(lang.scripts()[0]),
+            Route::Unknown => None,
+        }
+    }
 }
 
 /// Letters per supported script, accumulated one character at a time —
@@ -163,6 +185,23 @@ mod tests {
         assert_eq!(route("नमस्ते दुनिया"), Route::Direct(Lang::Hin));
         assert_eq!(route("مرحبا بالعالم"), Route::Direct(Lang::Ara));
         assert_eq!(route("12345 !!!"), Route::Unknown);
+    }
+
+    #[test]
+    fn route_reports_observed_script() {
+        assert_eq!(route("Привет, как дела?").script(), Some(Script::Cyrillic));
+        assert_eq!(route("Hello world").script(), Some(Script::Latin));
+        assert_eq!(route("Привіт hello мир").script(), Some(Script::Cyrillic));
+        assert_eq!(route("こんにちは世界").script(), Some(Script::Kana));
+        assert_eq!(
+            route("東京駅へ行くのが好きですか").script(),
+            Some(Script::Kana)
+        );
+        assert_eq!(route("北京是中国的首都").script(), Some(Script::Han));
+        assert_eq!(route("नमस्ते दुनिया").script(), Some(Script::Devanagari));
+        assert_eq!(route("مرحبا بالعالم").script(), Some(Script::Arabic));
+        assert_eq!(route("12345 !!!").script(), None);
+        assert_eq!(ScriptGroup::Direct.script(), None);
     }
 
     #[test]

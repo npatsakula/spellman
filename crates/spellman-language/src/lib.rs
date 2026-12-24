@@ -15,9 +15,10 @@ use std::fmt;
 use std::str::FromStr;
 
 /// Writing system of a language (or of a single character via
-/// [`char_script`]). `Kana` covers hiragana and katakana — the script unique
-/// to Japanese among the supported languages.
-#[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
+/// [`char_script`]). `Kana` marks Japanese text (hiragana/katakana alone or
+/// mixed with kanji) — the script unique to Japanese among the supported
+/// languages — so its ISO 15924 code is `"Jpan"`.
+#[derive(Copy, Clone, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
 #[allow(missing_docs)]
 pub enum Script {
     Latin,
@@ -26,6 +27,80 @@ pub enum Script {
     Arabic,
     Han,
     Kana,
+}
+
+impl Script {
+    /// All supported scripts.
+    pub const ALL: [Script; 6] = [
+        Script::Latin,
+        Script::Cyrillic,
+        Script::Devanagari,
+        Script::Arabic,
+        Script::Han,
+        Script::Kana,
+    ];
+
+    /// ISO 15924 four-letter script code.
+    ///
+    /// [`Script::Kana`] marks Japanese text (kana alone or mixed with kanji),
+    /// so it maps to `"Jpan"`.
+    pub const fn code(self) -> &'static str {
+        match self {
+            Script::Latin => "Latn",
+            Script::Cyrillic => "Cyrl",
+            Script::Devanagari => "Deva",
+            Script::Arabic => "Arab",
+            Script::Han => "Hani",
+            Script::Kana => "Jpan",
+        }
+    }
+
+    /// ISO 15924 four-letter script code (alias of [`Script::code`]).
+    pub const fn iso_15924(self) -> &'static str {
+        self.code()
+    }
+
+    /// English name of the script variant.
+    pub const fn name(self) -> &'static str {
+        match self {
+            Script::Latin => "Latin",
+            Script::Cyrillic => "Cyrillic",
+            Script::Devanagari => "Devanagari",
+            Script::Arabic => "Arabic",
+            Script::Han => "Han",
+            Script::Kana => "Kana",
+        }
+    }
+}
+
+/// Failed to parse a [`Script`] from an ISO 15924 code.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UnknownScript(pub String);
+
+impl fmt::Display for UnknownScript {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "unknown script code: {}", self.0)
+    }
+}
+
+impl std::error::Error for UnknownScript {}
+
+impl FromStr for Script {
+    type Err = UnknownScript;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        Script::ALL
+            .iter()
+            .find(|script| script.code().eq_ignore_ascii_case(s))
+            .copied()
+            .ok_or_else(|| UnknownScript(s.to_owned()))
+    }
+}
+
+impl fmt::Display for Script {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.code())
+    }
 }
 
 /// Script of a single codepoint, restricted to the scripts this inventory
@@ -51,19 +126,21 @@ pub const fn char_script(c: char) -> Option<Script> {
 ///     Rus {
 ///         iso1:    Some("ru"),
 ///         iso3:    "rus",
-///         nllb:    Some("rus_Cyrl"),
+///         nllb:    &["rus_Cyrl"],
 ///         name:    "Russian",
-///         script:  Script::Cyrillic,
+///         scripts: &[Script::Cyrillic],
 ///         flag:    "🇷🇺",
 ///         names:   { Rus: "Русский" },
 ///     },
 /// }
 /// ```
 ///
-/// `iso1` / `nllb` are `Option<&'static str>` — languages the
-/// standard doesn't cover carry `None`. (Whisper codes are deliberately
-/// not a column: for every language of this inventory that Whisper
-/// supports, its code IS the ISO 639-1 code — use [`Lang::iso_639_1`].)
+/// `iso1` is `Option<&'static str>` — languages the standard doesn't cover
+/// carry `None`. `scripts` lists the supported writing systems (primary first)
+/// and `nllb` holds the parallel NLLB-200 / FLORES-style codes (1-to-1 with
+/// `scripts`). (Whisper codes are deliberately not a column: for every
+/// language of this inventory that Whisper supports, its code IS the ISO
+/// 639-1 code — use [`Lang::iso_639_1`].)
 /// `names` maps a display language to a
 /// localized name (empty `{}` when none); unknown display languages fall
 /// back to the English `name`. `flag` is the flag emoji of the primary
@@ -83,7 +160,7 @@ macro_rules! languages {
                 iso3:    $iso3:expr,
                 nllb:    $nllb:expr,
                 name:    $name:expr,
-                script:  $script:expr,
+                scripts: $scripts:expr,
                 flag:    $flag:expr,
                 names:   { $( $display:ident : $local:literal ),* $(,)? },
             }
@@ -123,10 +200,10 @@ macro_rules! languages {
                 match self { $(Lang::$variant => $iso1,)* }
             }
 
-            /// NLLB-200 / FLORES-200 code when the language is covered —
-            /// otherwise a FLORES-style script-qualified code for the
-            /// variety (see the table rows).
-            pub const fn nllb(self) -> Option<&'static str> {
+            /// NLLB-200 / FLORES-200 codes parallel to [`Lang::scripts`]
+            /// (FLORES-style script-qualified codes where NLLB doesn't cover
+            /// the variety; see the table rows).
+            pub const fn nllb_codes(self) -> &'static [&'static str] {
                 match self { $(Lang::$variant => $nllb,)* }
             }
 
@@ -135,9 +212,16 @@ macro_rules! languages {
                 match self { $(Lang::$variant => $name,)* }
             }
 
-            /// Primary script of the language.
-            pub const fn script(self) -> Script {
-                match self { $(Lang::$variant => $script,)* }
+            /// Writing systems supported for this language (primary first).
+            pub const fn scripts(self) -> &'static [Script] {
+                match self { $(Lang::$variant => $scripts,)* }
+            }
+
+            /// NLLB-200 / FLORES-style code for a specific writing system,
+            /// when that script is listed in [`Lang::scripts`].
+            pub fn nllb_for(self, script: Script) -> Option<&'static str> {
+                let idx = self.scripts().iter().position(|&s| s == script)?;
+                self.nllb_codes().get(idx).copied()
             }
 
             /// Flag emoji of the primary speaker country; republic
@@ -170,9 +254,9 @@ crate::languages! {
     Rus {
         iso1:    Some("ru"),
         iso3:    "rus",
-        nllb:    Some("rus_Cyrl"),
+        nllb:    &["rus_Cyrl"],
         name:    "Russian",
-        script:  Script::Cyrillic,
+        scripts: &[Script::Cyrillic],
         flag:    "🇷🇺",
         names:   {
             Cmn: "俄语",
@@ -185,9 +269,9 @@ crate::languages! {
     Ukr {
         iso1:    Some("uk"),
         iso3:    "ukr",
-        nllb:    Some("ukr_Cyrl"),
+        nllb:    &["ukr_Cyrl"],
         name:    "Ukrainian",
-        script:  Script::Cyrillic,
+        scripts: &[Script::Cyrillic],
         flag:    "🇺🇦",
         names:   {
             Cmn: "乌克兰语",
@@ -200,9 +284,9 @@ crate::languages! {
     Bel {
         iso1:    Some("be"),
         iso3:    "bel",
-        nllb:    Some("bel_Cyrl"),
+        nllb:    &["bel_Cyrl"],
         name:    "Belarusian",
-        script:  Script::Cyrillic,
+        scripts: &[Script::Cyrillic],
         flag:    "🇧🇾",
         names:   {
             Cmn: "白俄罗斯语",
@@ -215,9 +299,9 @@ crate::languages! {
     Bul {
         iso1:    Some("bg"),
         iso3:    "bul",
-        nllb:    Some("bul_Cyrl"),
+        nllb:    &["bul_Cyrl"],
         name:    "Bulgarian",
-        script:  Script::Cyrillic,
+        scripts: &[Script::Cyrillic],
         flag:    "🇧🇬",
         names:   {
             Cmn: "保加利亚语",
@@ -230,9 +314,9 @@ crate::languages! {
     Mkd {
         iso1:    Some("mk"),
         iso3:    "mkd",
-        nllb:    Some("mkd_Cyrl"),
+        nllb:    &["mkd_Cyrl"],
         name:    "Macedonian",
-        script:  Script::Cyrillic,
+        scripts: &[Script::Cyrillic],
         flag:    "🇲🇰",
         names:   {
             Cmn: "马其顿语",
@@ -245,9 +329,9 @@ crate::languages! {
     Srp {
         iso1:    Some("sr"),
         iso3:    "srp",
-        nllb:    Some("srp_Cyrl"),
+        nllb:    &["srp_Cyrl", "srp_Latn"],
         name:    "Serbian",
-        script:  Script::Cyrillic,
+        scripts: &[Script::Cyrillic, Script::Latin],
         flag:    "🇷🇸",
         names:   {
             Cmn: "塞尔维亚语",
@@ -260,9 +344,9 @@ crate::languages! {
     Kaz {
         iso1:    Some("kk"),
         iso3:    "kaz",
-        nllb:    Some("kaz_Cyrl"),
+        nllb:    &["kaz_Cyrl", "kaz_Latn"],
         name:    "Kazakh",
-        script:  Script::Cyrillic,
+        scripts: &[Script::Cyrillic, Script::Latin],
         flag:    "🇰🇿",
         names:   {
             Cmn: "哈萨克语",
@@ -275,9 +359,9 @@ crate::languages! {
     Kir {
         iso1:    Some("ky"),
         iso3:    "kir",
-        nllb:    Some("kir_Cyrl"),
+        nllb:    &["kir_Cyrl"],
         name:    "Kyrgyz",
-        script:  Script::Cyrillic,
+        scripts: &[Script::Cyrillic],
         flag:    "🇰🇬",
         names:   {
             Cmn: "柯尔克孜语",
@@ -290,9 +374,9 @@ crate::languages! {
     Tgk {
         iso1:    Some("tg"),
         iso3:    "tgk",
-        nllb:    Some("tgk_Cyrl"),
+        nllb:    &["tgk_Cyrl"],
         name:    "Tajik",
-        script:  Script::Cyrillic,
+        scripts: &[Script::Cyrillic],
         flag:    "🇹🇯",
         names:   {
             Cmn: "塔吉克语",
@@ -305,11 +389,11 @@ crate::languages! {
     Uzn {
         iso1:    Some("uz"),
         iso3:    "uzn",
-        // FLORES-200 ships Uzbek only as uzn_Latn; this row is the Cyrillic
-        // variety, so the code stays script-qualified.
-        nllb:    Some("uzn_Cyrl"),
+        // FLORES-200 ships Uzbek as uzn_Latn; Cyrillic is also supported
+        // via its script-qualified code.
+        nllb:    &["uzn_Cyrl", "uzn_Latn"],
         name:    "Uzbek",
-        script:  Script::Cyrillic,
+        scripts: &[Script::Cyrillic, Script::Latin],
         flag:    "🇺🇿",
         names:   {
             Cmn: "乌孜别克语",
@@ -322,9 +406,9 @@ crate::languages! {
     Tat {
         iso1:    Some("tt"),
         iso3:    "tat",
-        nllb:    Some("tat_Cyrl"),
+        nllb:    &["tat_Cyrl"],
         name:    "Tatar",
-        script:  Script::Cyrillic,
+        scripts: &[Script::Cyrillic],
         // Tatarstan — republic within Russia.
         flag:    "🇷🇺",
         names:   {
@@ -338,9 +422,9 @@ crate::languages! {
     Bak {
         iso1:    Some("ba"),
         iso3:    "bak",
-        nllb:    Some("bak_Cyrl"),
+        nllb:    &["bak_Cyrl"],
         name:    "Bashkir",
-        script:  Script::Cyrillic,
+        scripts: &[Script::Cyrillic],
         // Bashkortostan — republic within Russia.
         flag:    "🇷🇺",
         names:   {
@@ -354,9 +438,9 @@ crate::languages! {
     Chv {
         iso1:    Some("cv"),
         iso3:    "chv",
-        nllb:    Some("chv_Cyrl"),
+        nllb:    &["chv_Cyrl"],
         name:    "Chuvash",
-        script:  Script::Cyrillic,
+        scripts: &[Script::Cyrillic],
         // Chuvashia — republic within Russia.
         flag:    "🇷🇺",
         names:   {
@@ -370,9 +454,9 @@ crate::languages! {
     Sah {
         iso1:    None, // no ISO 639-1 code; "sah" is the 639-3 subtag
         iso3:    "sah",
-        nllb:    Some("sah_Cyrl"),
+        nllb:    &["sah_Cyrl"],
         name:    "Sakha",
-        script:  Script::Cyrillic,
+        scripts: &[Script::Cyrillic],
         // Sakha (Yakutia) — republic within Russia.
         flag:    "🇷🇺",
         names:   {
@@ -386,9 +470,9 @@ crate::languages! {
     Tyv {
         iso1:    None, // no ISO 639-1 code
         iso3:    "tyv",
-        nllb:    Some("tyv_Cyrl"),
+        nllb:    &["tyv_Cyrl"],
         name:    "Tuvan",
-        script:  Script::Cyrillic,
+        scripts: &[Script::Cyrillic],
         // Tuva — republic within Russia.
         flag:    "🇷🇺",
         names:   {
@@ -403,9 +487,9 @@ crate::languages! {
         // NLLB follows GlotLID: Halh Mongolian `khk_Cyrl`.
         iso1:    Some("mn"),
         iso3:    "mon",
-        nllb:    Some("khk_Cyrl"),
+        nllb:    &["khk_Cyrl"],
         name:    "Mongolian",
-        script:  Script::Cyrillic,
+        scripts: &[Script::Cyrillic],
         flag:    "🇲🇳",
         names:   {
             Cmn: "蒙古语",
@@ -418,9 +502,9 @@ crate::languages! {
     Oss {
         iso1:    Some("os"),
         iso3:    "oss",
-        nllb:    Some("oss_Cyrl"),
+        nllb:    &["oss_Cyrl"],
         name:    "Ossetian",
-        script:  Script::Cyrillic,
+        scripts: &[Script::Cyrillic],
         // Most speakers live in North Ossetia–Alania (Russia), not Georgia.
         flag:    "🇷🇺",
         names:   {
@@ -434,9 +518,9 @@ crate::languages! {
     Che {
         iso1:    Some("ce"),
         iso3:    "che",
-        nllb:    Some("che_Cyrl"),
+        nllb:    &["che_Cyrl"],
         name:    "Chechen",
-        script:  Script::Cyrillic,
+        scripts: &[Script::Cyrillic],
         // Chechnya — republic within Russia.
         flag:    "🇷🇺",
         names:   {
@@ -450,9 +534,9 @@ crate::languages! {
     Udm {
         iso1:    None, // no ISO 639-1 code
         iso3:    "udm",
-        nllb:    Some("udm_Cyrl"),
+        nllb:    &["udm_Cyrl"],
         name:    "Udmurt",
-        script:  Script::Cyrillic,
+        scripts: &[Script::Cyrillic],
         // Udmurtia — republic within Russia.
         flag:    "🇷🇺",
         names:   {
@@ -468,9 +552,9 @@ crate::languages! {
         iso3:    "mhr",
         // Not covered by NLLB-200/FLORES-200; mari_Cyrl is the FLORES-style
         // code for Mari, not mhr_Cyrl.
-        nllb:    Some("mari_Cyrl"),
+        nllb:    &["mari_Cyrl"],
         name:    "Mari",
-        script:  Script::Cyrillic,
+        scripts: &[Script::Cyrillic],
         // Mari El — republic within Russia.
         flag:    "🇷🇺",
         names:   {
@@ -484,9 +568,9 @@ crate::languages! {
     Kpv {
         iso1:    None, // Komi-Zyrian proper; "kv" is the Komi macrolanguage
         iso3:    "kpv",
-        nllb:    Some("kpv_Cyrl"),
+        nllb:    &["kpv_Cyrl"],
         name:    "Komi",
-        script:  Script::Cyrillic,
+        scripts: &[Script::Cyrillic],
         // Komi Republic — republic within Russia.
         flag:    "🇷🇺",
         names:   {
@@ -501,9 +585,9 @@ crate::languages! {
     Eng {
         iso1:    Some("en"),
         iso3:    "eng",
-        nllb:    Some("eng_Latn"),
+        nllb:    &["eng_Latn"],
         name:    "English",
-        script:  Script::Latin,
+        scripts: &[Script::Latin],
         flag:    "🇬🇧",
         names:   {
             Cmn: "英语",
@@ -516,9 +600,9 @@ crate::languages! {
     Spa {
         iso1:    Some("es"),
         iso3:    "spa",
-        nllb:    Some("spa_Latn"),
+        nllb:    &["spa_Latn"],
         name:    "Spanish",
-        script:  Script::Latin,
+        scripts: &[Script::Latin],
         flag:    "🇪🇸",
         names:   {
             Cmn: "西班牙语",
@@ -531,9 +615,9 @@ crate::languages! {
     Fra {
         iso1:    Some("fr"),
         iso3:    "fra",
-        nllb:    Some("fra_Latn"),
+        nllb:    &["fra_Latn"],
         name:    "French",
-        script:  Script::Latin,
+        scripts: &[Script::Latin],
         flag:    "🇫🇷",
         names:   {
             Cmn: "法语",
@@ -546,9 +630,9 @@ crate::languages! {
     Por {
         iso1:    Some("pt"),
         iso3:    "por",
-        nllb:    Some("por_Latn"),
+        nllb:    &["por_Latn"],
         name:    "Portuguese",
-        script:  Script::Latin,
+        scripts: &[Script::Latin],
         flag:    "🇵🇹",
         names:   {
             Cmn: "葡萄牙语",
@@ -561,9 +645,9 @@ crate::languages! {
     Deu {
         iso1:    Some("de"),
         iso3:    "deu",
-        nllb:    Some("deu_Latn"),
+        nllb:    &["deu_Latn"],
         name:    "German",
-        script:  Script::Latin,
+        scripts: &[Script::Latin],
         flag:    "🇩🇪",
         names:   {
             Cmn: "德语",
@@ -580,9 +664,9 @@ crate::languages! {
         iso3:    "cmn",
         // FLORES-200 uses zho_Hans; cmn_Hans is the individual-language
         // (Mandarin) equivalent.
-        nllb:    Some("cmn_Hans"),
+        nllb:    &["cmn_Hans"],
         name:    "Mandarin",
-        script:  Script::Han,
+        scripts: &[Script::Han],
         flag:    "🇨🇳",
         names:   {
             Cmn: "普通话",
@@ -595,9 +679,9 @@ crate::languages! {
     Jpn {
         iso1:    Some("ja"),
         iso3:    "jpn",
-        nllb:    Some("jpn_Jpan"),
+        nllb:    &["jpn_Jpan"],
         name:    "Japanese",
-        script:  Script::Kana, // kana presence is the Japanese differentiator
+        scripts: &[Script::Kana], // kana presence is the Japanese differentiator
         flag:    "🇯🇵",
         names:   {
             Cmn: "日语",
@@ -610,9 +694,9 @@ crate::languages! {
     Hin {
         iso1:    Some("hi"),
         iso3:    "hin",
-        nllb:    Some("hin_Deva"),
+        nllb:    &["hin_Deva"],
         name:    "Hindi",
-        script:  Script::Devanagari,
+        scripts: &[Script::Devanagari],
         flag:    "🇮🇳",
         names:   {
             Cmn: "印地语",
@@ -627,9 +711,9 @@ crate::languages! {
         iso3:    "ara",
         // FLORES-200 uses arb_Arab (Standard Arabic); ara_Arab is the
         // macrolanguage-code equivalent.
-        nllb:    Some("ara_Arab"),
+        nllb:    &["ara_Arab"],
         name:    "Arabic",
-        script:  Script::Arabic,
+        scripts: &[Script::Arabic],
         flag:    "🇦🇪",
         names:   {
             Cmn: "阿拉伯语",
@@ -666,12 +750,17 @@ impl Lang {
     }
 
     /// Parse from an NLLB-200 / FLORES-style code (`"rus_Cyrl"`),
-    /// case-insensitively. Script-qualified: `"rus"` does not match.
-    pub fn from_nllb(code: &str) -> Option<Lang> {
-        Lang::ALL
-            .iter()
-            .copied()
-            .find(|lang| lang.nllb().is_some_and(|c| c.eq_ignore_ascii_case(code)))
+    /// case-insensitively, returning the matched `(Lang, Script)` pair.
+    /// Script-qualified: `"rus"` does not match.
+    pub fn from_nllb(code: &str) -> Option<(Lang, Script)> {
+        Lang::ALL.iter().copied().find_map(|lang| {
+            lang.scripts()
+                .iter()
+                .copied()
+                .zip(lang.nllb_codes().iter().copied())
+                .find(|(_, c)| c.eq_ignore_ascii_case(code))
+                .map(|(script, _)| (lang, script))
+        })
     }
 }
 
@@ -718,30 +807,63 @@ mod tests {
         for lang in [Lang::Sah, Lang::Tyv, Lang::Udm, Lang::Mhr, Lang::Kpv] {
             assert_eq!(lang.iso_639_1(), None, "{}", lang.code());
         }
-        assert_eq!(Lang::Rus.nllb(), Some("rus_Cyrl"));
-        assert_eq!(Lang::Mon.nllb(), Some("khk_Cyrl"));
-        assert_eq!(Lang::Mhr.nllb(), Some("mari_Cyrl"));
-        assert_eq!(Lang::Cmn.nllb(), Some("cmn_Hans"));
+        assert_eq!(Lang::Rus.nllb_for(Script::Cyrillic), Some("rus_Cyrl"));
+        assert_eq!(Lang::Rus.nllb_for(Script::Latin), None);
+        assert_eq!(Lang::Kaz.nllb_for(Script::Cyrillic), Some("kaz_Cyrl"));
+        assert_eq!(Lang::Kaz.nllb_for(Script::Latin), Some("kaz_Latn"));
+        assert_eq!(Lang::Mon.nllb_for(Script::Cyrillic), Some("khk_Cyrl"));
+        assert_eq!(Lang::Mhr.nllb_for(Script::Cyrillic), Some("mari_Cyrl"));
+        assert_eq!(Lang::Cmn.nllb_for(Script::Han), Some("cmn_Hans"));
     }
 
     #[test]
     fn from_code_round_trips() {
-        // Every recorded ISO 639-1 / NLLB code parses back to its language,
-        // case-insensitively; nothing extra matches.
+        // Every recorded ISO 639-1 / NLLB code parses back to its language
+        // (and script for NLLB), case-insensitively; nothing extra matches.
         for lang in Lang::ALL {
+            assert!(!lang.scripts().is_empty(), "{}", lang.code());
+            assert_eq!(
+                lang.scripts().len(),
+                lang.nllb_codes().len(),
+                "{}",
+                lang.code()
+            );
             if let Some(iso1) = lang.iso_639_1() {
                 assert_eq!(Lang::from_iso_639_1(iso1), Some(lang), "{}", lang.code());
                 assert_eq!(Lang::from_iso_639_1(&iso1.to_uppercase()), Some(lang));
             }
-            if let Some(nllb) = lang.nllb() {
-                assert_eq!(Lang::from_nllb(nllb), Some(lang), "{}", lang.code());
-                assert_eq!(Lang::from_nllb(&nllb.to_uppercase()), Some(lang));
+            for (&script, &nllb) in lang.scripts().iter().zip(lang.nllb_codes()) {
+                assert_eq!(lang.nllb_for(script), Some(nllb), "{}", lang.code());
+                assert_eq!(Lang::from_nllb(nllb), Some((lang, script)), "{nllb}");
+                assert_eq!(
+                    Lang::from_nllb(&nllb.to_uppercase()),
+                    Some((lang, script)),
+                    "{nllb}"
+                );
             }
         }
         assert_eq!(Lang::from_iso_639_1("ru"), Some(Lang::Rus));
         assert_eq!(Lang::from_iso_639_1("kk"), Some(Lang::Kaz));
-        assert_eq!(Lang::from_nllb("rus_Cyrl"), Some(Lang::Rus));
-        assert_eq!(Lang::from_nllb("khk_Cyrl"), Some(Lang::Mon));
+        assert_eq!(
+            Lang::from_nllb("rus_Cyrl"),
+            Some((Lang::Rus, Script::Cyrillic))
+        );
+        assert_eq!(
+            Lang::from_nllb("kaz_Latn"),
+            Some((Lang::Kaz, Script::Latin))
+        );
+        assert_eq!(
+            Lang::from_nllb("uzn_Latn"),
+            Some((Lang::Uzn, Script::Latin))
+        );
+        assert_eq!(
+            Lang::from_nllb("srp_Latn"),
+            Some((Lang::Srp, Script::Latin))
+        );
+        assert_eq!(
+            Lang::from_nllb("khk_Cyrl"),
+            Some((Lang::Mon, Script::Cyrillic))
+        );
         // Wrong system or unqualified code does not match.
         assert_eq!(Lang::from_iso_639_1("rus"), None);
         assert_eq!(Lang::from_iso_639_1("sah"), None); // 639-3, not 639-1
@@ -799,15 +921,18 @@ mod tests {
     #[test]
     fn scripts_partition_the_inventory() {
         for lang in Lang::ALL[..21].iter() {
-            assert_eq!(lang.script(), Script::Cyrillic, "{}", lang.code());
+            assert_eq!(lang.scripts()[0], Script::Cyrillic, "{}", lang.code());
         }
         for lang in Lang::ALL[21..26].iter() {
-            assert_eq!(lang.script(), Script::Latin, "{}", lang.code());
+            assert_eq!(lang.scripts()[0], Script::Latin, "{}", lang.code());
         }
-        assert_eq!(Lang::Cmn.script(), Script::Han);
-        assert_eq!(Lang::Jpn.script(), Script::Kana);
-        assert_eq!(Lang::Hin.script(), Script::Devanagari);
-        assert_eq!(Lang::Ara.script(), Script::Arabic);
+        for lang in [Lang::Srp, Lang::Kaz, Lang::Uzn] {
+            assert_eq!(lang.scripts(), &[Script::Cyrillic, Script::Latin]);
+        }
+        assert_eq!(Lang::Cmn.scripts(), &[Script::Han]);
+        assert_eq!(Lang::Jpn.scripts(), &[Script::Kana]);
+        assert_eq!(Lang::Hin.scripts(), &[Script::Devanagari]);
+        assert_eq!(Lang::Ara.scripts(), &[Script::Arabic]);
     }
 
     #[test]
@@ -823,5 +948,42 @@ mod tests {
         assert_eq!(char_script('م'), Some(Script::Arabic));
         assert_eq!(char_script('7'), None);
         assert_eq!(char_script('!'), None);
+    }
+
+    #[test]
+    fn script_codes_round_trip() {
+        assert_eq!(Script::ALL.len(), 6);
+        assert_eq!(Script::Latin.code(), "Latn");
+        assert_eq!(Script::Cyrillic.code(), "Cyrl");
+        assert_eq!(Script::Devanagari.code(), "Deva");
+        assert_eq!(Script::Arabic.code(), "Arab");
+        assert_eq!(Script::Han.code(), "Hani");
+        assert_eq!(Script::Kana.code(), "Jpan");
+
+        assert_eq!(Script::Latin.name(), "Latin");
+        assert_eq!(Script::Cyrillic.name(), "Cyrillic");
+        assert_eq!(Script::Devanagari.name(), "Devanagari");
+        assert_eq!(Script::Arabic.name(), "Arabic");
+        assert_eq!(Script::Han.name(), "Han");
+        assert_eq!(Script::Kana.name(), "Kana");
+
+        for script in Script::ALL {
+            assert_eq!(script.iso_15924(), script.code());
+            assert_eq!(script.to_string(), script.code());
+            let parsed: Script = script.code().parse().unwrap();
+            assert_eq!(parsed, script);
+            assert_eq!(
+                script.code().to_ascii_lowercase().parse::<Script>(),
+                Ok(script)
+            );
+            assert_eq!(
+                script.code().to_ascii_uppercase().parse::<Script>(),
+                Ok(script)
+            );
+        }
+
+        let err = "Zzzz".parse::<Script>().unwrap_err();
+        assert_eq!(err, UnknownScript("Zzzz".to_owned()));
+        assert_eq!(err.to_string(), "unknown script code: Zzzz");
     }
 }

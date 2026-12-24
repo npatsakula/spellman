@@ -70,10 +70,17 @@ struct Tally {
 }
 
 impl Tally {
-    fn record(&mut self, d: &Detection) {
-        let code = d.lang.map(|l| l.code()).unwrap_or("und");
-        *self.langs.entry(code).or_default() += 1;
-        self.uncertain += u64::from(d.is_uncertain);
+    fn record(&mut self, d: Option<Detection>) {
+        match d {
+            Some(d) => {
+                *self.langs.entry(d.lang.code()).or_default() += 1;
+                self.uncertain += u64::from(d.is_uncertain);
+            }
+            None => {
+                *self.langs.entry("und").or_default() += 1;
+                self.uncertain += 1;
+            }
+        }
     }
 
     fn merge(mut self, other: Tally) -> Tally {
@@ -127,7 +134,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             .par_iter()
             .with_min_len(64)
             .fold(Tally::default, |mut acc, sentence| {
-                acc.record(&detector.detect(sentence));
+                acc.record(detector.detect(sentence));
                 acc
             })
             .reduce(Tally::default, Tally::merge)

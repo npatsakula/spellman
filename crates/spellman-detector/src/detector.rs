@@ -15,7 +15,7 @@ use std::fmt;
 use std::path::Path;
 
 use fearless_simd::Level;
-use spellman_language::{Lang, NUM_LANGS};
+use spellman_language::{Lang, NUM_LANGS, Script};
 
 use crate::Detection;
 use crate::features::FeatureConfig;
@@ -160,7 +160,9 @@ impl Detector {
     }
 
     /// Detect the language of one document of arbitrary length.
-    pub fn detect(&self, text: &str) -> Detection {
+    ///
+    /// Returns `None` when the text contains no letters from a supported script.
+    pub fn detect(&self, text: &str) -> Option<Detection> {
         if self.features.n_min == 1 && self.features.n_max == 5 {
             return self.detect_fused_1_5(text);
         }
@@ -171,23 +173,20 @@ impl Detector {
             self.log2_d,
             self.level,
             |route, tokens| match route {
-                Route::Direct(lang) => Detection {
-                    lang: Some(lang),
+                Route::Direct(lang) => Some(Detection {
+                    lang,
+                    script: lang.scripts()[0],
                     confidence: 1.0,
                     is_uncertain: false,
-                },
-                Route::Unknown => Detection {
-                    lang: None,
-                    confidence: 0.0,
-                    is_uncertain: true,
-                },
-                Route::Group(_) => self.score_tokens(tokens),
+                }),
+                Route::Unknown => None,
+                Route::Group(group) => self.score_tokens(tokens, group.script()?),
             },
         )
     }
 
     #[inline(always)]
-    fn detect_fused_1_5(&self, text: &str) -> Detection {
+    fn detect_fused_1_5(&self, text: &str) -> Option<Detection> {
         let mut state = FusedAccum::default();
 
         let route = crate::features::with_fused_1_5(text, |keys, tok_buf| {
@@ -195,66 +194,71 @@ impl Detector {
         });
 
         match route {
-            Route::Direct(lang) => Detection {
-                lang: Some(lang),
+            Route::Direct(lang) => Some(Detection {
+                lang,
+                script: lang.scripts()[0],
                 confidence: 1.0,
                 is_uncertain: false,
-            },
-            Route::Unknown => Detection {
-                lang: None,
-                confidence: 0.0,
-                is_uncertain: true,
-            },
-            Route::Group(_) => match state.overflow_sums {
-                None => {
-                    let (best_id, confidence) = simd::readout_softmax(
-                        self.level,
-                        &state.acc,
-                        state.total_tokens,
-                        &self.scales,
-                        &self.bias,
-                    );
-                    Detection {
-                        lang: Lang::ALL.get(best_id).copied(),
-                        confidence,
-                        is_uncertain: confidence < self.theta,
+            }),
+            Route::Unknown => None,
+            Route::Group(group) => {
+                let script = group.script()?;
+                match state.overflow_sums {
+                    None => {
+                        let (best_id, confidence) = simd::readout_softmax(
+                            self.level,
+                            &state.acc,
+                            state.total_tokens,
+                            &self.scales,
+                            &self.bias,
+                        );
+                        let lang = Lang::ALL.get(best_id).copied()?;
+                        Some(Detection {
+                            lang,
+                            script,
+                            confidence,
+                            is_uncertain: confidence < self.theta,
+                        })
+                    }
+                    Some(mut sums) => {
+                        for ((dst, &raw), &scale) in sums
+                            .iter_mut()
+                            .zip(&state.acc)
+                            .zip(&self.scales[..NUM_LANGS])
+                        {
+                            *dst += raw as f32 * scale;
+                        }
+                        pooled_to_detection(
+                            &sums,
+                            state.total_tokens,
+                            &self.bias[..NUM_LANGS],
+                            self.theta,
+                            script,
+                        )
                     }
                 }
-                Some(mut sums) => {
-                    for ((dst, &raw), &scale) in sums
-                        .iter_mut()
-                        .zip(&state.acc)
-                        .zip(&self.scales[..NUM_LANGS])
-                    {
-                        *dst += raw as f32 * scale;
-                    }
-                    pooled_to_detection(
-                        &sums,
-                        state.total_tokens,
-                        &self.bias[..NUM_LANGS],
-                        self.theta,
-                    )
-                }
-            },
+            }
         }
     }
 
     /// Detect a batch of documents sequentially on the calling thread.
-    pub fn detect_batch(&self, texts: &[&str]) -> Vec<Detection> {
+    pub fn detect_batch(&self, texts: &[&str]) -> Vec<Option<Detection>> {
         texts.iter().map(|t| self.detect(t)).collect()
     }
 
     #[inline]
-    fn score_tokens(&self, tokens: &[u32]) -> Detection {
+    fn score_tokens(&self, tokens: &[u32], script: Script) -> Option<Detection> {
         if tokens.len() <= I32_CHUNK_LEN * 2 {
             let acc: [i32; TABLE_COLS] = simd::accumulate_tokens(self.level, &self.table, tokens);
             let (best_id, confidence) =
                 simd::readout_softmax(self.level, &acc, tokens.len(), &self.scales, &self.bias);
-            return Detection {
-                lang: Lang::ALL.get(best_id).copied(),
+            let lang = Lang::ALL.get(best_id).copied()?;
+            return Some(Detection {
+                lang,
+                script,
                 confidence,
                 is_uncertain: confidence < self.theta,
-            };
+            });
         }
 
         let mut sums = [0.0f32; NUM_LANGS];
@@ -264,7 +268,13 @@ impl Detector {
                 *dst += raw as f32 * scale;
             }
         }
-        pooled_to_detection(&sums, tokens.len(), &self.bias[..NUM_LANGS], self.theta)
+        pooled_to_detection(
+            &sums,
+            tokens.len(),
+            &self.bias[..NUM_LANGS],
+            self.theta,
+            script,
+        )
     }
 }
 
@@ -342,7 +352,8 @@ fn pooled_to_detection(
     count: usize,
     bias: &[f32],
     theta: f32,
-) -> Detection {
+    script: Script,
+) -> Option<Detection> {
     let inv = if count > 0 { 1.0 / count as f32 } else { 0.0 };
     let mut logits = [0.0f32; NUM_LANGS];
     let mut best_id = 0usize;
@@ -361,11 +372,13 @@ fn pooled_to_detection(
         sum += (l - max).exp();
     }
     let confidence = 1.0 / sum;
-    Detection {
-        lang: Lang::ALL.get(best_id).copied(),
+    let lang = Lang::ALL.get(best_id).copied()?;
+    Some(Detection {
+        lang,
+        script,
         confidence,
         is_uncertain: confidence < theta,
-    }
+    })
 }
 
 #[cfg(test)]
@@ -377,19 +390,18 @@ mod tests {
     fn assert_send_sync<T: Send + Sync>() {}
 
     /// Independent scalar reference implementation using `bucket_tokens`.
-    fn reference_detect(model: &Model, text: &str) -> Detection {
-        match crate::route::route(text) {
-            Route::Direct(lang) => Detection {
-                lang: Some(lang),
+    fn reference_detect(model: &Model, text: &str) -> Option<Detection> {
+        let route = crate::route::route(text);
+        match route {
+            Route::Direct(lang) => Some(Detection {
+                lang,
+                script: lang.scripts()[0],
                 confidence: 1.0,
                 is_uncertain: false,
-            },
-            Route::Unknown => Detection {
-                lang: None,
-                confidence: 0.0,
-                is_uncertain: true,
-            },
-            Route::Group(_) => {
+            }),
+            Route::Unknown => None,
+            Route::Group(group) => {
+                let script = group.script()?;
                 let toks = bucket_tokens(text, &model.features, &model.hasher, model.log2_d);
                 let mut sums = [0.0f32; NUM_LANGS];
                 for t in &toks {
@@ -399,7 +411,7 @@ mod tests {
                         *acc += sign * (q as f32) * scale;
                     }
                 }
-                pooled_to_detection(&sums, toks.len(), &model.bias, model.metadata.theta)
+                pooled_to_detection(&sums, toks.len(), &model.bias, model.metadata.theta, script)
             }
         }
     }
@@ -415,23 +427,36 @@ mod tests {
         test_support::write_test_model(tmp.path());
         let det = Detector::load(tmp.path()).unwrap();
 
-        let cyr = det.detect("Привет, как дела?");
-        let lat = det.detect("Hello world");
-        let jpn = det.detect("こんにちは");
+        let cyr = det.detect("Привет, как дела?").unwrap();
+        let lat = det.detect("Hello world").unwrap();
+        let jpn = det.detect("こんにちは").unwrap();
+        let cmn = det.detect("北京是中国的首都").unwrap();
+        let hin = det.detect("नमस्ते दुनिया").unwrap();
+        let ara = det.detect("مرحبا بالعالم").unwrap();
         let unk = det.detect("12345");
 
-        assert_eq!(jpn.lang, Some(Lang::Jpn));
+        assert_eq!(cyr.script, Script::Cyrillic);
+        assert_eq!(lat.script, Script::Latin);
+
+        assert_eq!(jpn.lang, Lang::Jpn);
+        assert_eq!(jpn.script, Script::Kana);
         assert_eq!(jpn.confidence, 1.0);
         assert!(!jpn.is_uncertain);
 
-        assert_eq!(unk.lang, None);
-        assert_eq!(unk.confidence, 0.0);
-        assert!(unk.is_uncertain);
+        assert_eq!(cmn.lang, Lang::Cmn);
+        assert_eq!(cmn.script, Script::Han);
+
+        assert_eq!(hin.lang, Lang::Hin);
+        assert_eq!(hin.script, Script::Devanagari);
+
+        assert_eq!(ara.lang, Lang::Ara);
+        assert_eq!(ara.script, Script::Arabic);
+
+        assert_eq!(unk, None);
 
         for d in [cyr, lat] {
-            let lang = d.lang.expect("group-routed detection has a language");
             assert!(d.confidence.is_finite() && (0.0..=1.0).contains(&d.confidence));
-            assert!(Lang::ALL.contains(&lang));
+            assert!(Lang::ALL.contains(&d.lang));
         }
     }
 
@@ -459,14 +484,21 @@ mod tests {
         for text in texts {
             let got = det.detect(text);
             let exp = reference_detect(&model, text);
-            assert_eq!(got.lang, exp.lang, "lang for {text:?}");
-            assert!(
-                (got.confidence - exp.confidence).abs() < 1e-6,
-                "conf for {text:?}: {} vs {}",
-                got.confidence,
-                exp.confidence
-            );
-            assert_eq!(got.is_uncertain, exp.is_uncertain, "uncertain for {text:?}");
+            match (got, exp) {
+                (Some(got), Some(exp)) => {
+                    assert_eq!(got.lang, exp.lang, "lang for {text:?}");
+                    assert_eq!(got.script, exp.script, "script for {text:?}");
+                    assert!(
+                        (got.confidence - exp.confidence).abs() < 1e-6,
+                        "conf for {text:?}: {} vs {}",
+                        got.confidence,
+                        exp.confidence
+                    );
+                    assert_eq!(got.is_uncertain, exp.is_uncertain, "uncertain for {text:?}");
+                }
+                (None, None) => {}
+                (g, e) => panic!("mismatch for {text:?}: {g:?} vs {e:?}"),
+            }
         }
     }
 
@@ -561,14 +593,21 @@ mod tests {
         ] {
             let got = det.detect(text);
             let exp = reference_detect(&model, text);
-            assert_eq!(got.lang, exp.lang, "lang for {text:?}");
-            assert!(
-                (got.confidence - exp.confidence).abs() < 1e-6,
-                "conf for {text:?}: {} vs {}",
-                got.confidence,
-                exp.confidence
-            );
-            assert_eq!(got.is_uncertain, exp.is_uncertain, "uncertain for {text:?}");
+            match (got, exp) {
+                (Some(got), Some(exp)) => {
+                    assert_eq!(got.lang, exp.lang, "lang for {text:?}");
+                    assert_eq!(got.script, exp.script, "script for {text:?}");
+                    assert!(
+                        (got.confidence - exp.confidence).abs() < 1e-6,
+                        "conf for {text:?}: {} vs {}",
+                        got.confidence,
+                        exp.confidence
+                    );
+                    assert_eq!(got.is_uncertain, exp.is_uncertain, "uncertain for {text:?}");
+                }
+                (None, None) => {}
+                (g, e) => panic!("mismatch for {text:?}: {g:?} vs {e:?}"),
+            }
         }
     }
 }

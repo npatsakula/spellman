@@ -125,7 +125,7 @@ fn fragments(rows: &[(Lang, String)], n: usize) -> Vec<(Lang, String)> {
 }
 
 /// Score `texts` across available CPU cores using `std::thread::scope`.
-fn detect_parallel(detector: &Detector, texts: &[&str]) -> Vec<Detection> {
+fn detect_parallel(detector: &Detector, texts: &[&str]) -> Vec<Option<Detection>> {
     let n = texts.len();
     if n < 64 {
         return detector.detect_batch(texts);
@@ -156,7 +156,7 @@ fn tally_fragments(detector: &Detector, items: &[(Lang, String)]) -> Tally {
     let mut tally = Tally::default();
     let texts: Vec<&str> = items.iter().map(|(_, t)| t.as_str()).collect();
     for ((gold, _), det) in items.iter().zip(detect_parallel(detector, &texts)) {
-        tally.record(*gold, det.lang == Some(*gold));
+        tally.record(*gold, det.is_some_and(|d| d.lang == *gold));
     }
     tally
 }
@@ -196,10 +196,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             21..=100 => 1,
             _ => 2,
         };
-        length_buckets[bucket].0 += usize::from(det.lang == Some(*gold));
+        length_buckets[bucket].0 += usize::from(det.is_some_and(|d| d.lang == *gold));
         length_buckets[bucket].1 += 1;
-        match det.lang {
-            Some(pred) => {
+        match det {
+            Some(det) => {
+                let pred = det.lang;
                 *confusion.counts.entry((*gold, pred)).or_default() += 1;
                 if pred != *gold {
                     let errs = errors.entry(*gold).or_default();

@@ -13,7 +13,7 @@ use parquet::basic::{Compression, ZstdLevel};
 use parquet::file::properties::WriterProperties;
 use spellman_detector::features::FeatureConfig;
 use spellman_detector::hash::FeatureHasher;
-use spellman_detector::{Detector, Lang};
+use spellman_detector::{Detector, Lang, Script};
 use spellman_train::data::{LoadOptions, discover_split_files, load_split};
 use spellman_train::quantize::{ExportConfig, export_model};
 use spellman_train::trainer::{SpellmanTrainer, TrainConfig};
@@ -125,16 +125,10 @@ fn parquet_train_export_and_detect_end_to_end() {
     let detector = Detector::load(&out_dir).unwrap();
     assert_eq!(detector.metadata().version, 3);
     assert_eq!(detector.metadata().log2_d, 12);
-    assert_eq!(
-        detector.detect("Привет, как дела сегодня?").lang,
-        Some(Lang::Rus)
-    );
-    assert_eq!(
-        detector.detect("Hello, how are you today?").lang,
-        Some(Lang::Eng)
-    );
-    assert_eq!(
-        detector.detect("Привіт, як справи сьогодні?").lang,
-        Some(Lang::Ukr)
-    );
+    let rus = detector.detect("Привет, как дела сегодня?").unwrap();
+    assert_eq!((rus.lang, rus.script), (Lang::Rus, Script::Cyrillic));
+    let eng = detector.detect("Hello, how are you today?").unwrap();
+    assert_eq!((eng.lang, eng.script), (Lang::Eng, Script::Latin));
+    let ukr = detector.detect("Привіт, як справи сьогодні?").unwrap();
+    assert_eq!((ukr.lang, ukr.script), (Lang::Ukr, Script::Cyrillic));
 }
