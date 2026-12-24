@@ -12,8 +12,8 @@ Russian/Ukrainian or Bulgarian/Macedonian.
 - **~99% accuracy** on out-of-domain sentences, **~95%** on real
   ≤19-character utterances — the regime where general detectors drop to
   70–85% ([full benchmarks](docs/benchmarks.md))
-- **~0.34–0.35 µs per document on one core** (~2.9M docs/s on Tatoeba),
-  **~0.04 µs across all cores** (~26.7M docs/s) — two orders of magnitude
+- **~0.34 µs per document on one core** (~2.9M docs/s on Tatoeba),
+  **~0.02–0.04 µs across all cores** (27–40M docs/s) — two orders of magnitude
   faster than fastText-class models
 - **7.9 MB model**, pure Rust, no runtime dependencies beyond the crate
 - MIT licensed, and the training data is commercially clean: no
@@ -101,10 +101,8 @@ Detection time on Tatoeba (37,051 sentences, `spellman eval`):
 
 | CPU | one thread | all cores | throughput (all cores) |
 |---|---|---|---|
-| Apple M4 Max (14 cores) | **0.34 µs/doc** | **0.04 µs/doc** | ~26.7M docs/s |
-| AMD Ryzen 9 7950X3D (16C/32T) | 0.35 µs/doc | 0.08 µs/doc¹ | ~13.3M docs/s¹ |
-
-¹ Cold run before the `spellman eval` warm-up fix; re-run with `--repeats 20` for steady-state timing.
+| Apple M4 Max (14 cores) | **0.34 µs/doc** | 0.04 µs/doc | ~26.7M docs/s |
+| AMD Ryzen 9 7950X3D (16C/32T) | **0.34 µs/doc** | **0.02 µs/doc** | **~40.5M docs/s** |
 
 Model load takes 1.7–3.8 ms. Single-document latency is 0.3–0.4 µs for short
 sentences (`spellman bench`) and 0.94–1.05 µs for a ~300-byte paragraph, with
