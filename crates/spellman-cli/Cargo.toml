@@ -1,6 +1,6 @@
 [package]
 name = "spellman-cli"
-version = "0.2.0"
+version = "0.4.0"
 edition = "2024"
 description = "spellman CLI: detect (stdin → ISO 639-3), eval, bench"
 license = "MIT"
@@ -15,7 +15,7 @@ name = "spellman"
 path = "src/main.rs"
 
 [dependencies]
-spellman-detector = { path = "../spellman-detector", version = "0.2" }
+spellman-detector = { path = "../spellman-detector", version = "0.4" }
 clap = { version = "4", default-features = false, features = ["std", "derive", "env", "help", "usage", "error-context"] }
 rayon = "1"
 serde_json = "1"
