@@ -80,23 +80,25 @@ impl From<crate::hub::HubError> for DetectorError {
 pub struct Detector {
     /// `[D]` 32-byte aligned rows (`D = 2^log2_d`), trailing columns zeroed.
     /// Padding row `D` is dropped because CPU inference gathers no padding.
-    table: Vec<TableRow>,
+    pub(crate) table: Vec<TableRow>,
     /// Language mapped to each table column (`[num_cols..TABLE_COLS]` is `None`).
-    col_langs: [Option<Lang>; TABLE_COLS],
+    pub(crate) col_langs: [Option<Lang>; TABLE_COLS],
     /// Number of active columns loaded from the model (`1..=TABLE_COLS`).
-    num_cols: usize,
+    pub(crate) num_cols: usize,
     /// Per-column scales, padded with `0.0` in `[num_cols..TABLE_COLS]`.
-    scales: [f32; TABLE_COLS],
+    pub(crate) scales: [f32; TABLE_COLS],
     /// Per-column bias, padded with `f32::NEG_INFINITY` in
     /// `[num_cols..TABLE_COLS]` so padding lanes never win argmax and
     /// contribute `0.0` to the softmax denominator.
-    bias: [f32; TABLE_COLS],
-    theta: f32,
-    log2_d: u32,
-    features: FeatureConfig,
-    hasher: FeatureHasher,
-    level: Level,
+    pub(crate) bias: [f32; TABLE_COLS],
+    pub(crate) theta: f32,
+    pub(crate) log2_d: u32,
+    pub(crate) features: FeatureConfig,
+    pub(crate) hasher: FeatureHasher,
+    pub(crate) level: Level,
     metadata: ModelMetadata,
+    /// Lazily computed calibration & state table for `detect_spans*`.
+    pub(crate) multi_cal: std::sync::OnceLock<crate::multi::MultiCalibration>,
 }
 
 impl Detector {
@@ -145,6 +147,7 @@ impl Detector {
             hasher: model.hasher,
             level: Level::new(),
             metadata: model.metadata,
+            multi_cal: std::sync::OnceLock::new(),
         }
     }
 

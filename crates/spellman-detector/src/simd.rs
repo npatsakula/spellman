@@ -551,7 +551,7 @@ fn fast_exp_neg_f32x8<S: Simd>(simd: S, x: f32x8<S>) -> f32x8<S> {
 
 /// Fused SIMD readout: converts `i32` column sums to `f32`, applies
 /// `scale / count + bias`, finds `(best_id, max)`, and computes softmax
-/// confidence `1.0 / Σ exp(logit - max)` using [`fast_exp_neg_f32x8`].
+/// confidence `1.0 / Σ exp(logit - max)` using `fast_exp_neg_f32x8`.
 ///
 /// Callers must pad `scales[num_cols..TABLE_COLS]` with `0.0` and
 /// `bias[num_cols..TABLE_COLS]` with `f32::NEG_INFINITY` so padding lanes
