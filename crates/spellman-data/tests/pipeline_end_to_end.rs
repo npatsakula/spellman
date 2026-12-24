@@ -235,6 +235,7 @@ fn offline_fetch_clean_and_mix_end_to_end() {
         short_floor: 0.50,
         wild_augment_frac: 0.10,
         short_augment_frac: 0.10,
+        augment_base_short: false,
         holdout_files: vec![holdout_path],
         sources: vec![kaz_cyrl_src, kaz_latn_src, tur_src, ron_src, tsv_src],
     };

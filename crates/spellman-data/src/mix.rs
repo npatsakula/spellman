@@ -267,10 +267,8 @@ pub fn mix_recipe(
     ] {
         let reg_tag = if is_train { "aug_train" } else { "aug_val" };
         for row in rows {
-            if row.register == "base_v16" {
-                continue;
-            }
-            if recipe.wild_augment_frac > 0.0 {
+            let is_base = row.register == "base_v16";
+            if !is_base && recipe.wild_augment_frac > 0.0 {
                 let mut r = row_rng(recipe.seed, b'w', row.lang, &row.text);
                 if r.next_f64() < recipe.wild_augment_frac {
                     let cand = wild_augment(&row.text, &mut r);
@@ -286,7 +284,7 @@ pub fn mix_recipe(
                     }
                 }
             }
-            if recipe.short_augment_frac > 0.0 {
+            if (!is_base || recipe.augment_base_short) && recipe.short_augment_frac > 0.0 {
                 let mut r = row_rng(recipe.seed, b's', row.lang, &row.text);
                 if r.next_f64() < recipe.short_augment_frac
                     && let Some(cand) = short_augment(&row.text, &mut r)

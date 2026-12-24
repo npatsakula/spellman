@@ -34,6 +34,10 @@ pub struct Recipe {
     /// Fraction of `train`/`val` rows duplicated as short 1–3 word fragments.
     #[serde(default = "default_aug_frac")]
     pub short_augment_frac: f64,
+    /// When `true`, also apply `short_augment_frac` to `base_v16` rows so
+    /// base and newly added languages share symmetric short-fragment priors.
+    #[serde(default)]
+    pub augment_base_short: bool,
     /// Frozen evaluation TSV files whose rows are dropped from all splits.
     #[serde(default)]
     pub holdout_files: Vec<PathBuf>,

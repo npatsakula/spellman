@@ -108,6 +108,14 @@ cargo run --release -p spellman-data -- validate recipes/v17.json
 cargo run --release -p spellman-data -- fetch recipes/v17.json --cache data-cache
 cargo run --release -p spellman-data -- clean recipes/v17.json --cache data-cache --model model
 cargo run --release -p spellman-data -- mix   recipes/v17.json --cache data-cache --out data/v17
+
+# Train the 32-column v17 model (symmetric short-augment Exp D config)
+cargo run --release -p spellman-train -- \
+  --data data/v17 \
+  --per-lang-cap 0 \
+  --epochs 10 \
+  --lexical-dropout 0.2 \
+  --out model-v17
 ```
 
 See [v17-datasets.md](v17-datasets.md) for the audited dataset inventory,

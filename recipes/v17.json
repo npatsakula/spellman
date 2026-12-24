@@ -17,7 +17,8 @@
   },
   "short_floor": 0.50,
   "wild_augment_frac": 0.05,
-  "short_augment_frac": 0.35,
+  "short_augment_frac": 0.15,
+  "augment_base_short": true,
   "holdout_files": [
     "eval/tatoeba_eval.tsv",
     "eval/rusentitweet_eval.tsv",
