@@ -5,7 +5,7 @@
   "cap_overrides": {},
   "script_caps": {
     "kaz_Cyrl": 120000,
-    "kaz_Latn": 80000,
+    "kaz_Latn": 110000,
     "uzn_Cyrl": 120000,
     "uzn_Latn": 120000,
     "srp_Cyrl": 120000,
@@ -17,7 +17,7 @@
   },
   "short_floor": 0.50,
   "wild_augment_frac": 0.05,
-  "short_augment_frac": 0.05,
+  "short_augment_frac": 0.35,
   "holdout_files": [
     "eval/tatoeba_eval.tsv",
     "eval/rusentitweet_eval.tsv",
@@ -25,7 +25,8 @@
     "eval/cosmus_rus_eval.tsv",
     "eval/cosmus_rus_eval_v2.tsv",
     "eval/lit_rus_eval.tsv",
-    "eval/short_eval.tsv"
+    "eval/short_eval.tsv",
+    "eval/v17_flores_eval.tsv"
   ],
   "sources": [
     {
@@ -335,6 +336,24 @@
       "max_docs": 25000,
       "transliterate": "kaz_cyrl_to_latn",
       "diverse": { "budget": 40000 }
+    },
+    {
+      "name": "kaz_latn_base_short_translit",
+      "license": "ODC-By-1.0 / CC0-1.0 / MIT / Apache-2.0 / CC-BY-4.0 / CC-BY-SA-4.0 (v16 audited mix)",
+      "kind": {
+        "type": "local",
+        "paths": ["data-cache/base_v16_spellman.parquet"],
+        "format": "parquet"
+      },
+      "lang": "kaz_Latn",
+      "register": "ugc_translit",
+      "where_eq": { "lang": "kaz" },
+      "required_script": "Cyrl",
+      "min_script_ratio": 0.85,
+      "no_chars": "ўЎ",
+      "ingest": { "mode": "raw", "min_chars": 3, "max_chars": 200, "drop_long": true },
+      "transliterate": "kaz_cyrl_to_latn",
+      "sample": 40000
     },
     {
       "name": "ita_latn_fw2",

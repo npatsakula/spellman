@@ -63,13 +63,16 @@ enum Command {
         #[arg(long)]
         only: Vec<String>,
     },
-    /// Mix cached shards into Zstd-19 `data/{train,val,test}-00000-of-00001.parquet`.
+    /// Mix cached shards into Zstd-compressed `data/{train,val,test}-00000-of-00001.parquet`.
     Mix {
         recipe: PathBuf,
         #[arg(long, default_value = "data-cache")]
         cache: PathBuf,
         #[arg(long)]
         out: PathBuf,
+        /// Zstd compression level for exported Parquet splits.
+        #[arg(long, default_value_t = 19)]
+        zstd_level: i32,
     },
     /// Fetch (if uncached) and mix a recipe end-to-end.
     Run {
@@ -83,6 +86,9 @@ enum Command {
         /// Number of sources to fetch concurrently.
         #[arg(long, default_value_t = 4)]
         jobs: usize,
+        /// Zstd compression level for exported Parquet splits.
+        #[arg(long, default_value_t = 19)]
+        zstd_level: i32,
     },
 }
 
@@ -160,6 +166,13 @@ fn run() -> Result<(), Box<dyn Error>> {
                 if !only.is_empty() && !only.iter().any(|n| n == &spec.name) {
                     continue;
                 }
+                if only.is_empty() && spec.register == "base_v16" {
+                    println!(
+                        "skipping base_v16 shard: {} (use --only to include)",
+                        spec.name
+                    );
+                    continue;
+                }
                 let shard = cache_shard_path(&cache, &spec.name);
                 if !shard.exists() {
                     continue;
@@ -192,9 +205,10 @@ fn run() -> Result<(), Box<dyn Error>> {
             recipe: path,
             cache,
             out,
+            zstd_level,
         } => {
             let recipe = Recipe::load(&path)?;
-            let manifest = mix_recipe(&recipe, &cache, &out)?;
+            let manifest = mix_recipe(&recipe, &cache, &out, zstd_level)?;
             print_manifest_summary(&manifest, &out);
         }
         Command::Run {
@@ -203,10 +217,11 @@ fn run() -> Result<(), Box<dyn Error>> {
             out,
             force,
             jobs,
+            zstd_level,
         } => {
             let recipe = Recipe::load(&path)?;
             fetch_recipe(&recipe, &cache, &[], force, jobs)?;
-            let manifest = mix_recipe(&recipe, &cache, &out)?;
+            let manifest = mix_recipe(&recipe, &cache, &out, zstd_level)?;
             print_manifest_summary(&manifest, &out);
         }
     }
@@ -215,13 +230,14 @@ fn run() -> Result<(), Box<dyn Error>> {
 
 fn print_manifest_summary(manifest: &spellman_data::mix::MixManifest, out: &std::path::Path) {
     println!(
-        "mixed -> {} (train={}, val={}, test={}, dedup_dropped={}, holdout_dropped={})",
+        "mixed -> {} (train={}, val={}, test={}, dedup_dropped={}, holdout_dropped={}, off_script_dropped={})",
         out.display(),
         manifest.split_counts.get("train").copied().unwrap_or(0),
         manifest.split_counts.get("val").copied().unwrap_or(0),
         manifest.split_counts.get("test").copied().unwrap_or(0),
         manifest.dedup_dropped,
         manifest.holdout_dropped,
+        manifest.off_script_dropped,
     );
     for (bucket, stats) in &manifest.per_bucket_train {
         let pct = if stats.total == 0 {

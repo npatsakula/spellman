@@ -8,6 +8,7 @@ use std::fs::{self, File};
 use std::io::{BufRead, BufReader};
 use std::path::Path;
 
+use rayon::prelude::*;
 use serde::Serialize;
 use spellman_detector::{Lang, MODEL_LANGS, Script};
 
@@ -28,6 +29,7 @@ pub struct MixManifest {
     pub split_counts: BTreeMap<String, usize>,
     pub holdout_dropped: usize,
     pub dedup_dropped: usize,
+    pub off_script_dropped: usize,
     pub per_bucket_train: BTreeMap<String, BucketStats>,
     pub sources: Vec<ManifestSource>,
 }
@@ -95,16 +97,34 @@ pub fn wild_augment(text: &str, rng: &mut Rng) -> String {
     collapse_whitespace(&out)
 }
 
-/// Extract a random 1–3 word fragment (`>= 3` chars) for short-text robustness.
+/// Extract a random 1–3 word fragment guaranteed to fit within
+/// `3..=SHORT_MAX_CHARS` chars for short-text robustness.
 pub fn short_augment(text: &str, rng: &mut Rng) -> Option<String> {
     let words: Vec<&str> = text.split_whitespace().collect();
     if words.is_empty() {
         return None;
     }
-    let span = 1 + rng.gen_range(3.min(words.len()));
+    let mut span = 1 + rng.gen_range(3.min(words.len()));
     let start = rng.gen_range(words.len() - span + 1);
-    let frag = words[start..start + span].join(" ");
-    (frag.chars().count() >= 3).then_some(frag)
+    while span > 0 {
+        let frag = words[start..start + span].join(" ");
+        let n = frag.chars().count();
+        if (3..=SHORT_MAX_CHARS).contains(&n) {
+            return Some(frag);
+        }
+        span -= 1;
+    }
+    let short_words: Vec<&str> = words
+        .into_iter()
+        .filter(|w| {
+            let n = w.chars().count();
+            (3..=SHORT_MAX_CHARS).contains(&n)
+        })
+        .collect();
+    if short_words.is_empty() {
+        return None;
+    }
+    Some(short_words[rng.gen_range(short_words.len())].to_owned())
 }
 
 fn bucket_cap(recipe: &Recipe, lang: Lang, script: Script) -> usize {
@@ -174,15 +194,33 @@ fn bucket_label(lang: Lang, script: Script) -> String {
         .unwrap_or_else(|| format!("{}_{}", lang.code(), script.code()))
 }
 
-/// Mix cached source shards into Zstd-19 `data/{train,val,test}-00000-of-00001.parquet`.
+/// Mix cached source shards into Zstd-compressed `data/{train,val,test}-00000-of-00001.parquet`.
 pub fn mix_recipe(
     recipe: &Recipe,
     cache_dir: &Path,
     out_dir: &Path,
+    zstd_level: i32,
 ) -> Result<MixManifest, DataError> {
     recipe.validate()?;
     let holdout = load_holdout(&recipe.holdout_files)?;
     let trained: HashSet<Lang> = MODEL_LANGS.iter().copied().collect();
+
+    // Read all cached shards in parallel, then consume in recipe order so
+    // encounter-order dedup stays deterministic.
+    let shard_batches: Vec<Vec<DataRow>> = recipe
+        .sources
+        .par_iter()
+        .map(|spec| {
+            let shard = cache_shard_path(cache_dir, &spec.name);
+            if !shard.exists() {
+                return Err(DataError::recipe(format!(
+                    "missing cached shard {} (run `spellman-data fetch` first)",
+                    shard.display()
+                )));
+            }
+            read_cached_parquet(&shard)
+        })
+        .collect::<Result<Vec<_>, _>>()?;
 
     let mut seen: HashSet<(u8, u64, u64)> = HashSet::new();
     let mut train_rows = Vec::new();
@@ -190,18 +228,17 @@ pub fn mix_recipe(
     let mut test_rows = Vec::new();
     let mut holdout_dropped = 0usize;
     let mut dedup_dropped = 0usize;
+    let mut off_script_dropped = 0usize;
 
-    for spec in &recipe.sources {
-        let shard = cache_shard_path(cache_dir, &spec.name);
-        if !shard.exists() {
-            return Err(DataError::recipe(format!(
-                "missing cached shard {} (run `spellman-data fetch` first)",
-                shard.display()
-            )));
-        }
-        let rows = read_cached_parquet(&shard)?;
+    for rows in shard_batches {
         for row in rows {
             if !trained.contains(&row.lang) {
+                continue;
+            }
+            // Drop unreachable non-Latin/non-Cyrillic noise rows (direct-script
+            // routing never sends them to the 32-column model).
+            if !matches!(row.script, Script::Latin | Script::Cyrillic) {
+                off_script_dropped += 1;
                 continue;
             }
             if holdout.contains(&row.text) {
@@ -307,24 +344,14 @@ pub fn mix_recipe(
 
     let data_dir = out_dir.join("data");
     fs::create_dir_all(&data_dir).map_err(|e| DataError::io(&data_dir, e))?;
-    write_rows_parquet(
-        &data_dir.join("train-00000-of-00001.parquet"),
-        &train_rows,
-        19,
-        false,
-    )?;
-    write_rows_parquet(
-        &data_dir.join("val-00000-of-00001.parquet"),
-        &val_rows,
-        19,
-        false,
-    )?;
-    write_rows_parquet(
-        &data_dir.join("test-00000-of-00001.parquet"),
-        &test_rows,
-        19,
-        false,
-    )?;
+    let exports: [(&str, &[DataRow]); 3] = [
+        ("train-00000-of-00001.parquet", &train_rows),
+        ("val-00000-of-00001.parquet", &val_rows),
+        ("test-00000-of-00001.parquet", &test_rows),
+    ];
+    exports.par_iter().try_for_each(|(name, rows)| {
+        write_rows_parquet(&data_dir.join(name), rows, zstd_level, false)
+    })?;
 
     let mut split_counts = BTreeMap::new();
     split_counts.insert("train".into(), train_rows.len());
@@ -349,6 +376,7 @@ pub fn mix_recipe(
         split_counts,
         holdout_dropped,
         dedup_dropped,
+        off_script_dropped,
         per_bucket_train,
         sources,
     };

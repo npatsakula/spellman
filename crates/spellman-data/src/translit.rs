@@ -21,11 +21,11 @@ pub enum KazOrthography {
 }
 
 /// Deterministically choose `(orthography, variant_bit)` from a stable
-/// document/sentence key: 50% `Official2021` (`variant_bit=false` 35% `ŋ`,
-/// `true` 15% `ñ`), 25% `Acute2018`, 25% `AsciiUgc`.
+/// document/sentence key: 50% `Official2021` (`variant_bit=false` 25% `ŋ`,
+/// `true` 25% `ñ`), 25% `Acute2018`, 25% `AsciiUgc`.
 pub fn select_kaz_orthography(doc_key: &str) -> (KazOrthography, bool) {
     let bucket = crc32fast::hash(doc_key.as_bytes()) % 100;
-    if bucket < 35 {
+    if bucket < 25 {
         (KazOrthography::Official2021, false)
     } else if bucket < 50 {
         (KazOrthography::Official2021, true)

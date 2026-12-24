@@ -273,7 +273,7 @@ fn offline_fetch_clean_and_mix_end_to_end() {
     write_rows_parquet(&cache_shard_path(&cache_dir, "tur_ugc"), &kept_tur, 6, true).unwrap();
 
     // Mix into final Zstd-19 Parquet splits.
-    let manifest = mix_recipe(&recipe, &cache_dir, &out_dir).unwrap();
+    let manifest = mix_recipe(&recipe, &cache_dir, &out_dir, 6).unwrap();
     assert!(manifest.holdout_dropped >= 1);
     assert!(out_dir.join("manifest.json").exists());
     assert!(out_dir.join("LICENSES.md").exists());
