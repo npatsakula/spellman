@@ -54,6 +54,9 @@ enum Command {
         /// Run sequentially on one thread instead of across all cores.
         #[arg(long)]
         single_thread: bool,
+        /// Timed eval repeats (reports median when > 1).
+        #[arg(long, default_value_t = 1)]
+        repeats: usize,
     },
     /// Probe texts, detections, and steady-state single- and multi-thread timing.
     Bench {
@@ -93,7 +96,8 @@ fn main() {
         Command::Eval {
             files,
             single_thread,
-        } => eval(&model_dir, files, *single_thread),
+            repeats,
+        } => eval(&model_dir, files, *single_thread, *repeats),
         Command::Bench { repeats, batch } => bench(&model_dir, *repeats, *batch),
     };
     if let Err(err) = result {
@@ -144,7 +148,13 @@ fn detect(model_dir: &Path, lines: bool, json: bool) -> Result<(), Box<dyn Error
     Ok(())
 }
 
-fn eval(model_dir: &Path, files: &[PathBuf], single_thread: bool) -> Result<(), Box<dyn Error>> {
+fn eval(
+    model_dir: &Path,
+    files: &[PathBuf],
+    single_thread: bool,
+    repeats: usize,
+) -> Result<(), Box<dyn Error>> {
+    let repeats = repeats.max(1);
     let mut rows: Vec<(Lang, String)> = Vec::new();
     let mut skipped = 0usize;
     for path in files {
@@ -177,13 +187,34 @@ fn eval(model_dir: &Path, files: &[PathBuf], single_thread: bool) -> Result<(), 
     let detector = Detector::load(model_dir)?;
     let refs: Vec<&str> = rows.iter().map(|(_, t)| t.as_str()).collect();
 
-    let t = Instant::now();
-    let preds = if single_thread {
-        detector.detect_batch(&refs)
+    // Warm up caches, thread-local scratch buffers, and (for parallel runs)
+    // the rayon thread pool so `dt` reflects steady-state detection time.
+    if single_thread {
+        std::hint::black_box(detector.detect_batch(&refs[..refs.len().min(256)]));
     } else {
-        detector.detect_batch_par(&refs)
-    };
-    let dt = t.elapsed();
+        std::hint::black_box(detector.detect_batch_par(&refs[..refs.len().min(8192)]));
+    }
+
+    let mut preds = Vec::new();
+    let mut durations = Vec::with_capacity(repeats);
+    for i in 0..repeats {
+        let t = Instant::now();
+        let batch = if single_thread {
+            detector.detect_batch(&refs)
+        } else {
+            detector.detect_batch_par(&refs)
+        };
+        let dt = t.elapsed();
+        durations.push(dt);
+        if i == 0 {
+            preds = batch;
+        } else {
+            std::hint::black_box(batch);
+        }
+    }
+    durations.sort();
+    let med = durations[durations.len() / 2];
+
     let ok = rows
         .iter()
         .zip(&preds)
@@ -195,10 +226,15 @@ fn eval(model_dir: &Path, files: &[PathBuf], single_thread: bool) -> Result<(), 
         rows.len(),
         100.0 * ok as f64 / rows.len() as f64
     );
-    println!(
-        "throughput: {dt:?} total, {:.2} µs/sample",
-        dt.as_nanos() as f64 / rows.len() as f64 / 1000.0
-    );
+    let us = med.as_nanos() as f64 / rows.len() as f64 / 1000.0;
+    if repeats == 1 {
+        println!("throughput: {med:?} total, {us:.2} µs/sample");
+    } else {
+        println!(
+            "throughput (median of {repeats}): {med:?} total, {us:.2} µs/sample (min {:?})",
+            durations[0]
+        );
+    }
     Ok(())
 }
 
